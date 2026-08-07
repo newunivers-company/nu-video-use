@@ -75,6 +75,44 @@ def get_preset(name: str) -> str:
 # -------- Auto grade (data-driven, per-clip) --------------------------------
 
 
+# Returned whenever analysis is impossible (unreadable file, no video stream,
+# ffmpeg failure). Describes a perfectly average image, so the caller emits the
+# conservative baseline correction instead of crashing the render.
+NEUTRAL_STATS: dict[str, float] = {"y_mean": 0.5, "y_std": 0.18, "sat_mean": 0.25}
+
+
+def probe_bit_depth(video: Path) -> int:
+    """Return the video stream's coded bit depth (8, 10, 12).
+
+    Deliberately NOT signalstats' `YBITDEPTH`: that reports how many bits the
+    *signal* actually occupies, which is content-dependent. A dark or flat shot
+    reports 6-7 even in an 8-bit file, so normalizing by 2^YBITDEPTH-1 divides
+    by 63 or 127 instead of 255 — and a genuinely underexposed take then reads
+    back as correctly exposed (or even overexposed), which is precisely the
+    footage auto-grade exists to lift. Read the container's real depth instead.
+    """
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=bits_per_raw_sample,pix_fmt",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(video)],
+            capture_output=True, text=True, check=True,
+        ).stdout.split()
+    except (subprocess.CalledProcessError, OSError):
+        return 8
+
+    for token in out:
+        if token.isdigit() and 8 <= int(token) <= 16:
+            return int(token)
+
+    # bits_per_raw_sample is often "N/A"; fall back to the pixel format name.
+    pix_fmt = " ".join(out)
+    for depth in (16, 14, 12, 10):
+        if str(depth) in pix_fmt:
+            return depth
+    return 8
+
+
 def _sample_frame_stats(
     video: Path,
     start: float,
@@ -109,17 +147,21 @@ def _sample_frame_stats(
             "-vf", f"fps={fps:.2f},signalstats,metadata=print:file={metadata_path}",
             "-f", "null", "-",
         ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (subprocess.CalledProcessError, OSError):
+            # Unreadable source, no video stream, missing codec. A grade is not
+            # worth failing a render over — fall back to no correction.
+            return dict(NEUTRAL_STATS)
 
         # Parse signalstats metadata. Signalstats reports values in the NATIVE
-        # bit depth of the decoded frame (8-bit → 0-255, 10-bit → 0-1023). We
-        # read YBITDEPTH and normalize by (2^depth - 1) so downstream math is
-        # in 0..1 regardless of source bit depth.
+        # bit depth of the decoded frame (8-bit → 0-255, 10-bit → 0-1023), so
+        # normalize by (2^depth - 1) from the stream's real depth to get 0..1.
         y_avgs: list[float] = []
         y_mins: list[float] = []
         y_maxs: list[float] = []
         sat_avgs: list[float] = []
-        bit_depth: int = 8
+        bit_depth: int = probe_bit_depth(video)
 
         def _parse_value(line: str) -> float | None:
             try:
@@ -130,11 +172,7 @@ def _sample_frame_stats(
         with open(metadata_path) as f:
             for line in f:
                 line = line.strip()
-                if "lavfi.signalstats.YBITDEPTH" in line:
-                    v = _parse_value(line)
-                    if v is not None:
-                        bit_depth = int(v)
-                elif "lavfi.signalstats.YAVG" in line:
+                if "lavfi.signalstats.YAVG" in line:
                     v = _parse_value(line)
                     if v is not None:
                         y_avgs.append(v)
@@ -153,7 +191,7 @@ def _sample_frame_stats(
 
         if not y_avgs:
             # Analysis failed — return neutral defaults (no correction)
-            return {"y_mean": 0.5, "y_std": 0.18, "sat_mean": 0.25}
+            return dict(NEUTRAL_STATS)
 
         # Normalize by native bit-depth max value
         max_val = (2 ** bit_depth) - 1
