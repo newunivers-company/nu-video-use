@@ -69,6 +69,41 @@ def test_empty_transcript_produces_no_phrases():
     assert pt.group_into_phrases([], 0.5) == []
 
 
+# -------- Script-aware token joining -----------------------------------------
+
+
+def test_chinese_tokens_join_without_spaces():
+    """CJK ASR emits one 'word' per character. Joining with spaces turns
+    老公我来看你了 into 老 公 我 来 看 你 了 — the LLM reads this file to pick cuts."""
+    phrases = phrases_of([(c, i * 0.2, i * 0.2 + 0.15)
+                          for i, c in enumerate("老公我来看你了")])
+    assert phrases[0]["text"] == "老公我来看你了"
+
+
+def test_japanese_tokens_join_without_spaces():
+    phrases = phrases_of([(c, i * 0.2, i * 0.2 + 0.15)
+                          for i, c in enumerate("生きてるよな")])
+    assert phrases[0]["text"] == "生きてるよな"
+
+
+def test_korean_keeps_spaces():
+    """Hangul orthography does use spaces — do not strip them."""
+    phrases = phrases_of([("안녕하세요", 0.0, 0.5), ("반갑습니다", 0.6, 1.1)])
+    assert phrases[0]["text"] == "안녕하세요 반갑습니다"
+
+
+def test_latin_keeps_spaces():
+    phrases = phrases_of([("hello", 0.0, 0.3), ("world", 0.35, 0.6)])
+    assert phrases[0]["text"] == "hello world"
+
+
+def test_mixed_script_with_latin_majority_keeps_spaces():
+    """A Chinese product name inside an English line must not collapse it."""
+    phrases = phrases_of([("we", 0.0, 0.2), ("shipped", 0.25, 0.5),
+                          ("小米", 0.55, 0.8), ("today", 0.85, 1.1)])
+    assert phrases[0]["text"] == "we shipped 小米 today"
+
+
 # -------- Markdown rendering -------------------------------------------------
 
 

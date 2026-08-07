@@ -598,7 +598,15 @@ def render_edl_timeline(
                     else:
                         canvas.paste(img, (sx, sy))
                         w = img.width
-                    draw.text((sx + 2, sy + thumb_h + 4), caption[:34], fill=DIM, font=small_font)
+                    # 캡션은 썸네일 폭 안에서 잘라낸다. 세로 소스는 썸네일이
+                    # 좁아서 고정 글자수로 자르면 옆 패널 위로 넘쳐 겹친다.
+                    label_text = caption
+                    while (label_text and
+                           draw.textlength(label_text, font=small_font) > w - 4):
+                        label_text = label_text[:-1]
+                    if label_text != caption and len(label_text) > 1:
+                        label_text = label_text[:-1] + "…"
+                    draw.text((sx + 2, sy + thumb_h + 4), label_text, fill=DIM, font=small_font)
                     sx += w
                 cursor = sx + gap
             y += row_h

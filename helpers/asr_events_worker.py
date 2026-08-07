@@ -1,0 +1,169 @@
+"""오디오 이벤트 태깅 워커 — 전사본에 (웃음)(박수) 같은 비언어 신호를 넣는다.
+
+SKILL.md 는 오디오 이벤트를 **비트 신호**로 쓴다: "(laughs)(sighs)(applause) 는
+비트를 표시한다. 웃음 자체가 비트이므로 그 뒤까지 늘려라." 로컬 ASR 엔진은
+어느 것도 이걸 내주지 않아서 Scribe 대비 유일하게 남아 있던 결손이었다.
+
+AudioSet 527 클래스로 학습된 AST 분류기를 창 단위로 밀어서 채운다. 게이트가
+없고 Laughter / Applause / Sigh / Gasp / Cheering / Crying / Screaming 이 모두
+클래스에 있다.
+
+한계:
+  - 창 단위(기본 2초)라 시작·끝이 그 해상도만큼 뭉툭하다. 컷을 이 경계에 직접
+    붙이지 말고 근처 단어 경계로 스냅해야 한다(Hard Rule 6).
+  - 배경음악이 크면 이벤트가 묻힌다.
+  - 말과 겹친 웃음은 잡히지 않는 경우가 많다.
+
+Usage:
+    <qwen-python> helpers/asr_events_worker.py <audio.wav> \
+        --transcript t.json --out t.json [--threshold 0.3]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import wave
+from pathlib import Path
+
+import numpy as np
+
+
+def log(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
+# 편집에서 비트로 쓸 만한 것만. Music/Speech/Silence 는 비트가 아니라 배경이라 뺀다.
+BEAT_EVENTS = {
+    "Laughter": "laughs",
+    "Giggle": "laughs",
+    "Chuckle, chortle": "laughs",
+    "Belly laugh": "laughs",
+    "Snicker": "laughs",
+    "Applause": "applause",
+    "Cheering": "cheering",
+    "Crying, sobbing": "crying",
+    "Sobbing": "crying",
+    "Whimper": "crying",
+    "Baby cry, infant cry": "crying",
+    "Sigh": "sighs",
+    "Gasp": "gasp",
+    "Screaming": "scream",
+    "Shout": "shout",
+    "Whispering": "whisper",
+}
+
+
+def read_wav16k(path: str) -> np.ndarray:
+    with wave.open(path, "rb") as f:
+        if f.getframerate() != 16000:
+            raise SystemExit(f"expected 16kHz, got {f.getframerate()}Hz")
+        n_ch = f.getnchannels()
+        pcm = np.frombuffer(f.readframes(f.getnframes()), dtype=np.int16)
+    pcm = pcm.astype(np.float32) / 32768.0
+    if n_ch > 1:
+        pcm = pcm.reshape(-1, n_ch).mean(axis=1)
+    return pcm
+
+
+def merge_spans(spans: list[tuple[float, float, str, float]],
+                gap: float = 0.35) -> list[tuple[float, float, str, float]]:
+    """같은 라벨이 이어지면 하나로 합친다. 창을 밀며 보므로 중복이 많다."""
+    out: list[list] = []
+    for s, e, label, score in sorted(spans, key=lambda x: (x[2], x[0])):
+        if out and out[-1][2] == label and s - out[-1][1] <= gap:
+            out[-1][1] = max(out[-1][1], e)
+            out[-1][3] = max(out[-1][3], score)
+        else:
+            out.append([s, e, label, score])
+    return [tuple(x) for x in sorted(out, key=lambda x: x[0])]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Audio event tagging")
+    ap.add_argument("audio")
+    ap.add_argument("--transcript", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--window", type=float, default=2.0)
+    ap.add_argument("--hop", type=float, default=1.0)
+    ap.add_argument("--threshold", type=float, default=0.30,
+                    help="시그모이드 확률 임계. 낮추면 오탐이 늘고, 오탐은 "
+                         "존재하지 않는 비트를 만들어 편집을 오도한다.")
+    ap.add_argument("--model", default="MIT/ast-finetuned-audioset-10-10-0.4593")
+    args = ap.parse_args()
+
+    import torch
+    from transformers import AutoFeatureExtractor, AutoModelForAudioClassification
+
+    payload = json.loads(Path(args.transcript).read_text(encoding="utf-8"))
+    pcm = read_wav16k(args.audio)
+    sr = 16000
+    duration = len(pcm) / sr
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    fe = AutoFeatureExtractor.from_pretrained(args.model)
+    model = AutoModelForAudioClassification.from_pretrained(args.model).to(device).eval()
+    id2label = model.config.id2label
+
+    win_n, hop_n = int(args.window * sr), int(args.hop * sr)
+    starts = list(range(0, max(1, len(pcm) - win_n + 1), hop_n)) or [0]
+
+    music_idx = next((i for i, l in id2label.items() if l == "Music"), None)
+
+    spans: list[tuple[float, float, str, float]] = []
+    music_probs: list[float] = []
+    for i in starts:
+        chunk = pcm[i:i + win_n]
+        if len(chunk) < sr * 0.4:
+            continue
+        inputs = fe(chunk, sampling_rate=sr, return_tensors="pt").to(device)
+        with torch.no_grad():
+            logits = model(**inputs).logits[0]
+        # AudioSet 은 다중 라벨이라 softmax 가 아니라 sigmoid 로 읽는다.
+        probs = torch.sigmoid(logits).cpu().numpy()
+        if music_idx is not None:
+            music_probs.append(float(probs[int(music_idx)]))
+        for idx in np.argsort(probs)[::-1][:8]:
+            label = id2label[int(idx)]
+            if label in BEAT_EVENTS and probs[idx] >= args.threshold:
+                spans.append((i / sr, min((i + win_n) / sr, duration),
+                              BEAT_EVENTS[label], float(probs[idx])))
+
+    merged = merge_spans(spans)
+    log(f"[events] {len(starts)} windows → {len(spans)} hits → {len(merged)} events")
+
+    events = [{"text": f"({lab})", "start": round(s, 3), "end": round(e, 3),
+               "type": "audio_event", "speaker_id": None, "confidence": round(sc, 3)}
+              for s, e, lab, sc in merged]
+
+    # 기존 엔트리와 시간순으로 병합한다. pack_transcripts 는 audio_event 를
+    # 구문 텍스트에 포함시키므로 순서가 곧 읽는 순서가 된다.
+    words = payload["words"] + events
+    words.sort(key=lambda w: (w["start"], 0 if w["type"] != "audio_event" else 1))
+    payload["words"] = words
+    # 배경음악 커버리지. video-use 의 컷 후보는 단어 사이 침묵에서 나오는데
+    # (Hard Rule 6·7), 음악이 깔린 소재에서는 그 "침묵"이 실제로는 조용하지
+    # 않아 전제가 무너진다. 측정해 보면 이 데이터셋의 드라마 클립은 거의 모든
+    # 창에서 Music 이 최상위였다. 편집자가 이걸 모르고 침묵 기반 컷을 신뢰하면
+    # 잘못된 지점에서 자르게 되므로, 진단값으로 남긴다.
+    music_ratio = (sum(1 for p in music_probs if p >= 0.5) / len(music_probs)
+                   if music_probs else 0.0)
+    payload["_events"] = {
+        "model": args.model,
+        "window_s": args.window,
+        "hop_s": args.hop,
+        "threshold": args.threshold,
+        "n_events": len(events),
+        "labels": sorted({e["text"] for e in events}),
+        "music_coverage": round(music_ratio, 2),
+        "music_note": ("배경음악이 우세합니다 — 침묵 기반 컷 후보를 신뢰하지 마세요"
+                       if music_ratio >= 0.5 else None),
+    }
+    Path(args.out).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    log(f"[events] {len(events)} event(s) {sorted({e['text'] for e in events})}  "
+        f"music={music_ratio:.0%} → {args.out}")
+
+
+if __name__ == "__main__":
+    main()

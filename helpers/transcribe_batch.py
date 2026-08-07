@@ -45,6 +45,30 @@ def main() -> None:
     )
     ap.add_argument("--workers", type=int, default=4, help="Parallel workers (default: 4)")
     ap.add_argument(
+        "--engine",
+        default="scribe",
+        choices=["scribe", "local", "whisperx", "qwen3"],
+        help="scribe = hosted ElevenLabs (billed per audio hour; the only option "
+             "that gives (laughs) audio events). "
+             "local = route by language (zh/ja→qwen3, else whisperx). "
+             "whisperx/qwen3 force one engine. Local engines are free and offline; "
+             "add --diarize for speaker labels.",
+    )
+    ap.add_argument(
+        "--diarize",
+        action="store_true",
+        help="Local engines only. Labels speakers as a post-pass using SpeechBrain "
+             "ECAPA embeddings + clustering. Accurate when --num-speakers is given; "
+             "the automatic count is unreliable on ~1s phrases.",
+    )
+    ap.add_argument(
+        "--detect-events",
+        action="store_true",
+        help="Local engines only. Tags (laughs)/(applause)/(crying)/(sigh) with an "
+             "AudioSet classifier, and records how much of the clip is scored with "
+             "background music — silence-based cut candidates are unreliable when it is.",
+    )
+    ap.add_argument(
         "--language",
         type=str,
         default=None,
@@ -75,6 +99,37 @@ def main() -> None:
     print(f"found {len(videos)} videos ({len(already_cached)} cached, {len(pending)} to transcribe)")
     if not pending:
         print("nothing to do")
+        return
+
+    if args.engine != "scribe":
+        from asr_local import diarize_many, tag_events_many, transcribe_many
+
+        engine = "auto" if args.engine == "local" else args.engine
+        out_paths = [edit_dir / "transcripts" / f"{v.stem}.json" for v in pending]
+        print(f"transcribing {len(pending)} files locally (one worker process)")
+        t0 = time.time()
+        written = transcribe_many(
+            pending, out_paths, engine=engine, language=args.language)
+        print(f"\ndone in {time.time() - t0:.1f}s  ({len(written)}/{len(pending)} written)")
+
+        if args.diarize:
+            print(f"labelling speakers "
+                  f"({'n=' + str(args.num_speakers) if args.num_speakers else 'count estimated'})")
+            t0 = time.time()
+            n = diarize_many(pending, out_paths, num_speakers=args.num_speakers)
+            print(f"done in {time.time() - t0:.1f}s  ({n}/{len(written)} labelled)")
+            if not args.num_speakers:
+                print("  note: the automatic speaker count is unreliable on short "
+                      "phrases — pass --num-speakers when you know it")
+
+        if args.detect_events:
+            print("tagging audio events ((laughs), (applause), (crying) …)")
+            t0 = time.time()
+            n = tag_events_many(pending, out_paths)
+            print(f"done in {time.time() - t0:.1f}s  ({n}/{len(written)} scanned)")
+
+        if len(written) != len(pending):
+            sys.exit(1)
         return
 
     api_key = load_api_key()

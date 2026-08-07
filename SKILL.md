@@ -72,7 +72,8 @@ Helpers (`helpers/transcribe.py`, `helpers/render.py`, etc.) live alongside this
 ## Helpers
 
 - **`transcribe.py <video>`** — single-file Scribe call. `--num-speakers N` and `--language <iso>` optional. Cached.
-- **`transcribe_batch.py <videos_dir>`** — 4-worker parallel transcription. Use for multi-take. Same `--language` / `--num-speakers` flags.
+- **`transcribe_batch.py <videos_dir>`** — batch transcription. `--engine scribe` (default, hosted) or `--engine local` (offline, free). Same `--language` / `--num-speakers` flags. See **Transcription engines** below.
+- **`asr_local.py <video>`** — single-file local transcription, same output schema as Scribe.
 - **`pack_transcripts.py --edit-dir <dir>`** — `transcripts/*.json` → `takes_packed.md` (phrase-level, break on silence ≥ 0.5s).
 - **`timeline_view.py <video> <start> <end>`** — filmstrip + waveform PNG. On-demand visual drill-down. **Not a scan tool** — use it at decision points, not constantly.
 - **`timeline_view.py --edl <edl.json> [--rendered final.mp4]`** — project view: every cut boundary in one image, the last frame before each cut beside the first frame after it, plus a proportional segment bar. With `--rendered` the frames come from the finished file at output-timeline positions — **this is the self-eval view** (step 7), and one call replaces a per-boundary loop.
@@ -109,6 +110,34 @@ For animations, create `<edit>/animations/slot_<id>/` with `Bash` and spawn a su
 - **Silence gaps are cut candidates.** Silences ≥400ms are usually the cleanest. 150–400ms phrase boundaries are usable with a visual check. <150ms is unsafe (mid-phrase).
 - **Example cut padding** (the launch video shipped with this): 50ms before the first kept word, 80ms after the last. Tighter for montage energy, looser for documentary. Stay in the 30–200ms working window (Hard Rule 7).
 - **Never reason audio and video independently.** Every cut must work on both tracks.
+
+## Transcription engines
+
+Scribe is the default and needs no setup. There is also a local path for when the quota runs out, the material is confidential, or the volume makes per-hour billing hurt.
+
+```bash
+transcribe_batch.py <dir> --engine local --language ko            # offline
+transcribe_batch.py <dir> --engine local --language ko \
+    --diarize --num-speakers 2 --detect-events                    # + speakers + (laughs)
+```
+
+Local engines run in **separate interpreters** under `~/asr-lab/envs/`, because they pin incompatible torch versions and because most sessions should not have to install a CUDA stack at all. `install.md` covers the setup.
+
+**`--engine local` routes by language, and the routing is mechanical, not a preference:**
+
+| Language | Engine | Why |
+|---|---|---|
+| ko, en, and other space-separated scripts | `whisperx` | Whisper + wav2vec2 forced alignment. Fast (RTF ≈ 0.04) and the most accurate transcript measured on conversational Korean. |
+| **zh, ja, yue, th** | `qwen3` | wav2vec2 alignment needs orthographic word boundaries. Scripts without spaces get one "word" per character with **no time between them** — measured: 163 Chinese words, **zero gaps**. No gaps means no cut candidates at all (Rules 6–7) and a `takes_packed.md` that is one undifferentiated blob. Qwen3's aligner produced 25 gaps on the same material, and those gaps are genuinely 6.2 dB quieter than the speech. |
+
+Override with `--engine whisperx` / `--engine qwen3` when you have a reason.
+
+**What the local path does not give you for free:**
+
+- **Speaker labels** need `--diarize` (SpeechBrain ECAPA embeddings + clustering). The clustering is accurate — but only when you tell it how many speakers there are. Automatic speaker-count estimation was measured as unreliable on phrases around a second long: no distance threshold in 0.45–0.95 got three test clips right simultaneously. **Pass `--num-speakers` whenever the footage makes it obvious.**
+- **Audio events** need `--detect-events` (AudioSet classifier). Window-quantized to ~2s, so snap any cut to a nearby word boundary rather than to the event edge.
+
+`--detect-events` also records **`music_coverage`** per source. Read it. Cut candidates come from silences between words, and on a scored track those "silences" are not silent — measured on this material, background music was the top-ranked audio class in nearly every window, and the gap-versus-speech level difference collapsed to under 1 dB. When `music_coverage` is high, stop trusting silence-derived cut points and verify with `timeline_view` instead.
 
 ## The packed transcript (primary reading view)
 

@@ -13,6 +13,11 @@ dependencies = [
 [project.optional-dependencies]
 animations = ["manim"]
 dev = ["pytest>=8.0"]
+# helpers/asr_local.py only. Deliberately NOT a base dependency: it pulls a
+# CUDA runtime and model weights, which most sessions never need because they
+# use the hosted Scribe path. Install with `uv sync --extra asr`, or run the
+# comparison environments in ~/asr-lab/ instead.
+asr = ["faster-whisper>=1.2", "nvidia-cublas-cu12", "nvidia-cudnn-cu12"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

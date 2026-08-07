@@ -145,6 +145,32 @@ Tell the user, in one short message:
 - That a good first message is: *"edit these into a launch video"* or *"inventory these takes and propose a strategy."*
 - That all outputs land in `<videos_dir>/edit/` — the repo stays clean.
 
+## Optional: offline transcription
+
+Only needed if the user wants to transcribe without Scribe — no per-hour billing, no audio leaving the machine. Skip this at install time and come back when they ask.
+
+The engines pin incompatible torch versions (WhisperX forces `torch==2.8`, which would break the others), so each gets its own interpreter. Keep them **outside** the project venv, which stays at ~90MB.
+
+```bash
+# WhisperX — ko/en and other space-separated scripts
+uv venv --python 3.12 ~/asr-lab/envs/whisperx
+VIRTUAL_ENV=~/asr-lab/envs/whisperx uv pip install whisperx
+
+# Qwen3-ASR — zh/ja, plus speaker labelling and audio events
+uv venv --python 3.13 ~/asr-lab/envs/qwen
+VIRTUAL_ENV=~/asr-lab/envs/qwen uv pip install torch torchaudio --torch-backend=cu128
+VIRTUAL_ENV=~/asr-lab/envs/qwen uv pip install 'transformers>=5.13' accelerate \
+    soundfile librosa soynlp nagisa speechbrain scikit-learn
+```
+
+`helpers/asr_local.py` finds these by default; `VIDEO_USE_WHISPERX_PYTHON` and `VIDEO_USE_QWEN_PYTHON` override the paths. A CUDA GPU is expected — CPU works but is slow enough to be impractical for anything beyond a test clip.
+
+Verify:
+
+```bash
+python helpers/asr_local.py <some_clip.mp4> --language ko -o /tmp/t.json
+```
+
 ## Keeping the skill current
 
 - `cd ~/Developer/video-use && git pull --ff-only` pulls the latest code. The symlink auto-picks it up on the next run.
