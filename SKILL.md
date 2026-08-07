@@ -71,12 +71,13 @@ Helpers (`helpers/transcribe.py`, `helpers/render.py`, etc.) live alongside this
 
 ## Helpers
 
-- **`transcribe.py <video>`** — single-file Scribe call. `--num-speakers N` optional. Cached.
-- **`transcribe_batch.py <videos_dir>`** — 4-worker parallel transcription. Use for multi-take.
+- **`transcribe.py <video>`** — single-file Scribe call. `--num-speakers N` and `--language <iso>` optional. Cached.
+- **`transcribe_batch.py <videos_dir>`** — 4-worker parallel transcription. Use for multi-take. Same `--language` / `--num-speakers` flags.
 - **`pack_transcripts.py --edit-dir <dir>`** — `transcripts/*.json` → `takes_packed.md` (phrase-level, break on silence ≥ 0.5s).
 - **`timeline_view.py <video> <start> <end>`** — filmstrip + waveform PNG. On-demand visual drill-down. **Not a scan tool** — use it at decision points, not constantly.
-- **`render.py <edl.json> -o <out>`** — per-segment extract → concat → overlays (PTS-shifted) → subtitles LAST. `--preview` for 720p fast. `--build-subtitles` to generate master.srt inline.
-- **`grade.py <in> -o <out>`** — ffmpeg filter chain grade. Presets + `--filter '<raw>'` for custom.
+- **`timeline_view.py --edl <edl.json> [--rendered final.mp4]`** — project view: every cut boundary in one image, the last frame before each cut beside the first frame after it, plus a proportional segment bar. With `--rendered` the frames come from the finished file at output-timeline positions — **this is the self-eval view** (step 7), and one call replaces a per-boundary loop.
+- **`render.py <edl.json> -o <out>`** — per-segment extract → concat → overlays (PTS-shifted) → subtitles LAST → loudness normalization. Quality ladder: default is final (1080p, `fast`, CRF 20), `--preview` is 1080p `medium` CRF 22 (evaluable for QC), `--draft` is 720p `ultrafast` CRF 28 (cut-point verification only — too degraded to judge grade or subtitle legibility). `--build-subtitles` generates master.srt inline. `--no-subtitles` skips them. `--no-loudnorm` skips the -14 LUFS normalization, which is **on by default**.
+- **`grade.py <in> -o <out>`** — ffmpeg filter chain grade. **Auto-analysis is the default mode**; `--preset <name>` for a fixed look, `--filter '<raw>'` for custom, `--analyze <clip>` to see what auto would do without writing a file, `--list-presets` to dump them all.
 
 For animations, create `<edit>/animations/slot_<id>/` with `Bash` and spawn a sub-agent via the `Agent` tool.
 
@@ -165,11 +166,14 @@ Your job is to **reason about the image**, not apply a preset. Look at a frame (
 
 Mental model is ASC CDL. Per channel: `out = (in * slope + offset) ** power`, then global saturation. `slope` → highlights, `offset` → shadows, `power` → midtones.
 
-**Example filter chains** (`grade.py` has `--list-presets`; use them as starting points or mix your own):
+**`auto` is the default and usually the right answer.** Set `"grade": "auto"` in the EDL and `render.py` analyzes **each segment range separately** (`signalstats` → mean luma, luma range, mean saturation) and emits a bounded per-segment correction. Every axis is hard-clamped to ±8% and **no hue shift is ever applied** — the goal is "clean, not graded". This is what fixes one take being slightly darker than the next without making the video look like it went through a filter. Inspect what it would do with `grade.py --analyze <clip>`.
 
-- **`warm_cinematic`** — retro/technical, subtle teal/orange split, desaturated. Shipped in a real launch video. Safe for talking heads.
+**Example filter chains** (`grade.py --list-presets`; use them as starting points or mix your own):
+
+- **`subtle`** — `eq=contrast=1.03:saturation=0.98`. The safe floor. What auto falls back to when a clip is already well-balanced.
 - **`neutral_punch`** — minimal corrective: contrast bump + gentle S-curve. No hue shifts.
-- **`none`** — straight copy. Default when the user hasn't asked.
+- **`warm_cinematic`** — retro/technical, subtle teal/orange split, desaturated. Shipped in a real launch video. **Opt-in only** — too aggressive for standard launch content. Test skin tones before committing.
+- **`none`** — straight copy. Use when the user explicitly wants the source untouched.
 
 For anything else — portraiture, nature, product, music video, documentary — invent your own chain. `grade.py --filter '<raw ffmpeg>'` accepts any filter string.
 
@@ -181,18 +185,46 @@ Subtitles have three dimensions worth reasoning about: **chunking** (1/2/3/sente
 
 **Worked styles** — pick, adapt, or invent:
 
-**`bold-overlay`** — short-form tech launch, fast-paced social. 2-word chunks, UPPERCASE, break on punctuation, Helvetica 18 Bold, white-on-outline, `MarginV=35`. `render.py` ships with this as `SUB_FORCE_STYLE`.
+**`bold-overlay`** — short-form tech launch, fast-paced social. 2-word chunks, UPPERCASE, break on punctuation, Helvetica 18 Bold, white-on-outline, `MarginV=90`. `render.py` ships with this as `SUB_FORCE_STYLE`.
+
+`MarginV=90` is **not taste — it is a platform safe-zone rule.** TikTok / Reels / Shorts chrome (caption, username, music ticker, right-rail actions) covers roughly the bottom 25–30% of a 1080×1920 frame. libass scales the render canvas against `PlayResY=288`, so 90 lands the caption baseline about 30% up from the bottom on any aspect ratio, clear of the UI everywhere. **Do not drop below ~75 without a specific reason.**
 
 ```
 FontName=Helvetica,FontSize=18,Bold=1,
 PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H00000000,
 BorderStyle=1,Outline=2,Shadow=0,
-Alignment=2,MarginV=35
+Alignment=2,MarginV=90
 ```
 
-**`natural-sentence`** (if you invent this mode) — narrative, documentary, education. 4–7 word chunks, sentence case, break on natural pauses, `MarginV=60–80`, larger font for readability, slightly wider max-width. No shipped force_style — design one if you need it.
+**`natural-sentence`** (if you invent this mode) — narrative, documentary, education. 4–7 word chunks, sentence case, break on natural pauses, larger font for readability, slightly wider max-width. No shipped force_style — design one if you need it. Keep `MarginV ≥ 75` for any vertical delivery (safe-zone rule above); for 16:9-only delivery where no platform chrome overlaps, lower values are fine.
 
 Invent a third style if neither fits. Hard rules: subtitles LAST (Rule 1), output-timeline offsets (Rule 5).
+
+### Non-Latin footage (Korean, Japanese, Chinese)
+
+`render.py --build-subtitles` **detects the script from the transcript** and switches the caption style accordingly. You do not need to configure this, but you do need to know it happens:
+
+| | Latin | CJK |
+|---|---|---|
+| Font | Helvetica | first installed of `Noto Sans CJK KR` → `NanumGothic` → `Apple SD Gothic Neo` → … |
+| Chunking | 2 words | ≤ 4 words **and** ≤ 14 characters |
+| Case | UPPERCASE | natural |
+| MarginV | 90 | 90 (the safe-zone rule is about platform UI, not script) |
+
+Why it is not one rule: Helvetica has no Hangul or Han coverage, so a CJK caption in it burns in as tofu boxes — a silent failure you only catch by looking at a frame. And two Korean 어절 occupy far more screen width than two English words, so a fixed word count overflows the frame. 14 characters matches Korean and Japanese broadcast subtitle practice.
+
+Override any of it per project with an EDL `subtitle_style` block:
+
+```json
+"subtitle_style": {"max_chars": 20, "font": "NanumBarunGothic", "margin_v": 120}
+```
+
+Two more things for non-English sessions:
+
+- **Pass `--language` to the transcriber** when you know it (`transcribe_batch.py <dir> --language ko`). Scribe auto-detects, but naming the language improves word-boundary accuracy — and word boundaries are what every cut is snapped to (Hard Rule 6).
+- `timeline_view` automatically swaps in a CJK-capable face for its word labels, so the drill-down view stays readable.
+
+**Verify by looking.** After the first render with burned-in captions on non-Latin footage, pull one frame with subtitles visible and actually look at it. Tofu boxes render without any error.
 
 ## Animations (when requested)
 
@@ -263,7 +295,17 @@ One sub-agent = one file (unique filenames, parallel agents don't overwrite each
 
 ## Output spec
 
-Match the source unless the user asked for something specific. Common targets: `1920×1080@24` cinematic, `1920×1080@30` screen content, `1080×1920@30` vertical social, `3840×2160@24` 4K cinema, `1080×1080@30` square. `render.py` defaults the scale to 1080p from any source; pass `--filter` or edit the extract command for other targets. Worth asking the user which delivery format matters.
+Match the source unless the user asked for something specific. Common targets: `1920×1080@24` cinematic, `1920×1080@30` screen content, `1080×1920@30` vertical social, `3840×2160@24` 4K cinema, `1080×1080@30` square.
+
+**By default `render.py` derives the canvas from the first source** — 1920×1080 for landscape, 1080×1920 for portrait — and takes the frame rate from that same source, so a 30fps screen recording is not conformed to 24fps judder. Override either with an `output` block in the EDL:
+
+```json
+"output": {"width": 1080, "height": 1080, "fps": 30}
+```
+
+**Every segment is fitted and padded onto that one canvas at that one frame rate.** This is load-bearing, not cosmetic: the concat step is a stream copy (Hard Rule 2), and the concat demuxer does not reconcile mismatched resolutions — a single vertical insert in a landscape edit would produce a file that plays back wrong instead of erroring. Sources whose aspect differs from the canvas are letterboxed or pillarboxed, never stretched, and `render.py` prints a note when the EDL mixes orientations. If you see that note, decide deliberately: pick the canvas that matches the majority, or crop the odd one out.
+
+Sources with no audio track (B-roll, screen captures, exported animations) get a generated silent track so they can be mixed into a talking-head edit freely. Worth asking the user which delivery format matters before the final render.
 
 ## EDL format
 
@@ -277,7 +319,9 @@ Match the source unless the user asked for something specific. Common targets: `
     {"source": "C0108", "start": 14.30, "end": 28.90,
      "beat": "SOLUTION", "quote": "...", "reason": "Only take without the false start."}
   ],
-  "grade": "warm_cinematic",
+  "grade": "auto",
+  "output": {"width": 1920, "height": 1080, "fps": 30},
+  "subtitle_style": {"max_chars": 20},
   "overlays": [
     {"file": "edit/animations/slot_1/render.mp4", "start_in_output": 0.0, "duration": 5.0}
   ],
@@ -286,7 +330,7 @@ Match the source unless the user asked for something specific. Common targets: `
 }
 ```
 
-`grade` is a preset name or raw ffmpeg filter. `overlays` are rendered animation clips. `subtitles` is optional and applied LAST.
+`grade` is `"auto"` (default, per-segment analysis), a preset name, or a raw ffmpeg filter. `output` is optional — omit it to inherit the first source's orientation and frame rate. `subtitle_style` is optional — omit it to let the script of the transcript pick the font, chunking and case. `overlays` are rendered animation clips. `subtitles` is optional and applied LAST.
 
 ## Memory — `project.md`
 
