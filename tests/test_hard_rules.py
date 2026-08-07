@@ -88,17 +88,27 @@ def test_rule1_subtitles_without_overlays_read_the_base(recorder, tmp_path):
 # -------- Rule 2: per-segment extract, lossless concat ----------------------
 
 
-def test_rule2_concat_is_lossless_copy(recorder, tmp_path):
-    """A re-encoding concat double-compresses every segment."""
-    segs = [tmp_path / "seg_00.mp4", tmp_path / "seg_01.mp4"]
+def test_rule2_concat_stream_copies_the_video(recorder, tmp_path):
+    """Re-encoding video here means every segment is compressed twice."""
+    segs = [tmp_path / "seg_00.mkv", tmp_path / "seg_01.mkv"]
     render.concat_segments(segs, tmp_path / "base.mp4", tmp_path)
 
     cmd = recorder.find("concat")
     assert "-f" in cmd and recorder.arg_after(cmd, "-f") == "concat"
-    assert "-c" in cmd and recorder.arg_after(cmd, "-c") == "copy", (
-        "concat must be stream-copy; re-encoding here means every segment is "
-        "compressed twice"
+    assert recorder.arg_after(cmd, "-c:v") == "copy", (
+        "video must be stream-copied through the concat"
     )
+
+
+def test_rule2_concat_encodes_audio_rather_than_copying_pcm(recorder, tmp_path):
+    """Segments carry PCM so their durations stay sample-exact; the concat is
+    where that becomes one continuous AAC stream."""
+    segs = [tmp_path / "seg_00.mkv", tmp_path / "seg_01.mkv"]
+    render.concat_segments(segs, tmp_path / "base.mp4", tmp_path)
+
+    cmd = recorder.find("concat")
+    assert recorder.arg_after(cmd, "-c:a") == "aac"
+    assert recorder.arg_after(cmd, "-ar") == "48000"
 
 
 def test_rule2_concat_list_covers_every_segment(monkeypatch, recorder, tmp_path):

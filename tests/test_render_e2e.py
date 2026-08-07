@@ -9,6 +9,8 @@ Everything here runs in `--draft` (720p ultrafast) to keep the suite usable.
 from __future__ import annotations
 
 import json
+import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -285,6 +287,152 @@ def test_final_render_uses_the_two_pass_measurement(edit_dir, landscape_clip):
     assert proc.returncode == 0, proc.stderr
     assert "loudnorm pass 1" in proc.stdout
     assert "loudnorm pass 2" in proc.stdout
+
+
+def _decoded_audio_seconds(path) -> float:
+    """Length of the audio as a player actually decodes it, not as the
+    container advertises. The two disagree exactly when this bug is present."""
+    import tempfile
+    import wave
+
+    with tempfile.TemporaryDirectory() as td:
+        wav = f"{td}/a.wav"
+        subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(path),
+             "-vn", "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le", wav],
+            check=True, capture_output=True,
+        )
+        with wave.open(wav, "rb") as w:
+            return w.getnframes() / 48000.0
+
+
+def _decoded_video_seconds(path, fps: float) -> float:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
+         "-show_entries", "stream=nb_read_frames", "-of", "default=nk=1:nw=1", str(path)],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    return int(out) / fps
+
+
+@pytest.mark.parametrize("n_segments", [1, 4, 8])
+def test_audio_does_not_drift_from_video_across_cuts(edit_dir, landscape_clip, n_segments):
+    """Encoding each segment to AAC and stream-copying the concat leaves every
+    segment's encoder priming in the stream, so the audio runs ~26.67ms long
+    per segment and the error accumulates — 8 cuts put it past 200ms, which is
+    visible lip-sync failure. The drift must not scale with the cut count."""
+    seg = 0.5
+    edl = write_edl(edit_dir, {
+        "sources": {"A": str(landscape_clip)},
+        "ranges": [{"source": "A", "start": i * seg, "end": (i + 1) * seg}
+                   for i in range(n_segments)],
+        "grade": "none",
+        "output": {"fps": 30},
+    })
+    out = edit_dir / "final.mp4"
+
+    proc = run_render(edl, out, "--draft", "--no-loudnorm")
+    assert proc.returncode == 0, proc.stderr
+
+    a = _decoded_audio_seconds(out)
+    v = _decoded_video_seconds(out, 30.0)
+    drift_ms = abs(a - v) * 1000
+
+    assert drift_ms < 40, (
+        f"{n_segments} segment(s): audio is {drift_ms:.1f}ms off the video. "
+        "This scales with cut count when segment audio is AAC."
+    )
+
+
+def test_silent_audio_does_not_crash_the_loudnorm_pass(edit_dir, silent_clip):
+    """A fully silent edit measures as -inf LUFS with an inf target offset.
+    Feeding that into loudnorm pass 2 aborts ffmpeg with exit 222, so the
+    render dies at the very last step — after all the expensive work."""
+    edl = write_edl(edit_dir, {
+        "sources": {"S": str(silent_clip)},
+        "ranges": [{"source": "S", "start": 0.0, "end": 2.0}],
+        "grade": "none",
+    })
+    out = edit_dir / "final.mp4"
+
+    proc = run_render(edl, out)  # loudnorm ON — this is the crash path
+    assert proc.returncode == 0, proc.stderr
+    assert out.exists() and probe_duration(out) == pytest.approx(2.0, abs=0.25)
+    assert has_audio_stream(out)
+
+
+def test_silent_track_with_content_free_audio_also_survives(edit_dir, landscape_clip, tmp_path):
+    """Same failure, different cause: a real AAC track carrying digital
+    silence. Common in rendered demos and screen captures."""
+    muted = tmp_path / "muted.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+         "-i", str(landscape_clip), "-af", "volume=0",
+         "-c:v", "copy", "-c:a", "aac", str(muted)],
+        check=True, capture_output=True,
+    )
+    edl = write_edl(edit_dir, {
+        "sources": {"M": str(muted)},
+        "ranges": [{"source": "M", "start": 0.0, "end": 2.0}],
+        "grade": "none",
+    })
+    out = edit_dir / "final.mp4"
+
+    proc = run_render(edl, out)
+    assert proc.returncode == 0, proc.stderr
+    assert out.exists()
+
+
+def test_audio_is_silent_distinguishes_content_from_silence(
+    landscape_clip, silent_clip, tmp_path
+):
+    import render
+
+    assert render.audio_is_silent(silent_clip) is True, "no audio track = nothing to normalize"
+    assert render.audio_is_silent(landscape_clip) is False, "a 440Hz sine is not silence"
+
+    muted = tmp_path / "muted.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+         "-i", str(landscape_clip), "-af", "volume=0",
+         "-c:v", "copy", "-c:a", "aac", str(muted)],
+        check=True, capture_output=True,
+    )
+    assert render.audio_is_silent(muted) is True, (
+        "an AAC track carrying digital silence must be treated as silent"
+    )
+
+
+def test_measure_loudness_rejects_non_finite_values(monkeypatch, tmp_path):
+    import render
+
+    silent_report = (
+        'x\n{ "input_i" : "-inf", "input_tp" : "-inf", "input_lra" : "0.00", '
+        '"input_thresh" : "-70.00", "target_offset" : "inf" }'
+    )
+    monkeypatch.setattr(
+        render.subprocess, "run",
+        lambda *a, **kw: SimpleNamespace(returncode=0, stdout="", stderr=silent_report),
+    )
+    assert render.measure_loudness(tmp_path / "any.mp4") is None, (
+        "a -inf measurement must be reported as a failed measurement, not "
+        "passed through to the filter string"
+    )
+
+
+def test_measure_loudness_accepts_a_normal_report(monkeypatch, tmp_path):
+    import render
+
+    report = (
+        'x\n{ "input_i" : "-22.52", "input_tp" : "-17.85", "input_lra" : "0.40", '
+        '"input_thresh" : "-32.60", "target_offset" : "0.05" }'
+    )
+    monkeypatch.setattr(
+        render.subprocess, "run",
+        lambda *a, **kw: SimpleNamespace(returncode=0, stdout="", stderr=report),
+    )
+    got = render.measure_loudness(tmp_path / "any.mp4")
+    assert got is not None and got["input_i"] == "-22.52"
 
 
 def test_missing_edl_fails_loudly(edit_dir):

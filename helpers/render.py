@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import subprocess
 import sys
@@ -329,8 +330,13 @@ def extract_segment(
         "-af", af,
         "-c:v", "libx264", "-preset", preset, "-crf", crf,
         "-pix_fmt", "yuv420p", "-r", str(out_fps),
-        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-        "-movflags", "+faststart",
+        # Segment audio stays uncompressed. AAC is a lapped transform: every
+        # independently encoded segment carries priming and padding samples
+        # that the concat demuxer keeps, so an AAC intermediate makes the
+        # audio run 26.67ms long PER SEGMENT and the error accumulates into
+        # visible lip-sync failure. PCM has no priming, so segment durations
+        # stay sample-exact and concat lands at 0.0ms drift.
+        "-c:a", "pcm_s16le", "-ar", "48000",
         str(out_path),
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -385,7 +391,9 @@ def extract_all_segments(
         start = float(r["start"])
         end = float(r["end"])
         duration = end - start
-        out_path = clips_dir / f"seg_{i:02d}_{src_name}.mp4"
+        # Matroska, not MP4: the intermediates carry PCM audio (see
+        # extract_segment) and MP4 has no standard mapping for it.
+        out_path = clips_dir / f"seg_{i:02d}_{src_name}.mkv"
 
         if is_auto:
             seg_filter, _stats = auto_grade_for_clip(src_path, start=start, duration=duration, verbose=False)
@@ -409,7 +417,25 @@ def extract_all_segments(
 
 
 def concat_segments(segment_paths: list[Path], out_path: Path, edit_dir: Path) -> None:
-    """Lossless concat via the concat demuxer. No re-encode."""
+    """Concat the segments: video stream-copied, audio re-encoded once.
+
+    The video copy is Hard Rule 2 — it is what stops every segment being
+    compressed twice when overlays are added later.
+
+    The audio is encoded here, once, from the segments' PCM. It is the only
+    AAC generation before loudness normalization, so this costs nothing in
+    quality relative to encoding it per segment — and it is what keeps the
+    output sample-exact.
+
+    Measured on a 2s-per-segment edit, audio length minus video length:
+
+        segments      1       2       4       8      12
+        AAC parts   +27ms   +53ms  +107ms  +213ms  +320ms
+        PCM parts     0ms     0ms     0ms     0ms     0ms
+
+    Past roughly 100ms that is visible lip-sync failure, and a normal
+    talking-head edit has far more than twelve cuts.
+    """
     out_path.parent.mkdir(parents=True, exist_ok=True)
     concat_list = edit_dir / "_concat.txt"
     concat_list.write_text("".join(f"file '{p.resolve()}'\n" for p in segment_paths))
@@ -418,7 +444,8 @@ def concat_segments(segment_paths: list[Path], out_path: Path, edit_dir: Path) -
         "ffmpeg", "-y",
         "-f", "concat", "-safe", "0",
         "-i", str(concat_list),
-        "-c", "copy",
+        "-c:v", "copy",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
         "-movflags", "+faststart",
         str(out_path),
     ]
@@ -760,7 +787,48 @@ def measure_loudness(video_path: Path) -> dict[str, str] | None:
     needed = {"input_i", "input_tp", "input_lra", "input_thresh", "target_offset"}
     if not needed.issubset(data.keys()):
         return None
+
+    # A silent track measures as `-inf` LUFS with `inf` target_offset. Those
+    # strings are valid JSON but ffmpeg rejects them as filter arguments, so
+    # feeding the measurement straight into pass 2 aborts the whole render
+    # (exit 222). Digital silence is not exotic — a fully silent B-roll edit,
+    # or a source whose audio track exists but carries nothing, both land here.
+    # Treat a non-finite measurement as a failed measurement.
+    for key in needed:
+        try:
+            if not math.isfinite(float(data[key])):
+                return None
+        except (TypeError, ValueError):
+            return None
     return data
+
+
+SILENCE_FLOOR_DB = -60.0
+
+
+def audio_is_silent(video_path: Path, floor_db: float = SILENCE_FLOOR_DB) -> bool:
+    """True if the audio track carries nothing above `floor_db`.
+
+    Loudness normalization of digital silence is undefined: the measured level
+    is -inf, so the gain needed to reach -14 LUFS is +inf, and applying it
+    produces NaN samples that the AAC encoder rejects outright (`Error
+    submitting audio frame`). Both the two-pass and the one-pass path hit this,
+    so the only safe answer is to detect silence up front and skip.
+
+    This is not a corner case: silent B-roll gets a generated silent track by
+    design, and rendered demos and screen captures frequently ship an AAC track
+    carrying nothing at all.
+    """
+    proc = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(video_path),
+         "-af", "volumedetect", "-vn", "-f", "null", "-"],
+        capture_output=True, text=True,
+    )
+    m = re.search(r"max_volume:\s*(-?[\d.]+) dB", proc.stderr)
+    if not m:
+        # No audio stream at all, or the probe failed — nothing to normalize.
+        return True
+    return float(m.group(1)) <= floor_db
 
 
 def apply_loudnorm_two_pass(
@@ -776,6 +844,15 @@ def apply_loudnorm_two_pass(
     In preview mode, skips the measurement pass and uses a one-pass approximation
     for speed. Final mode always does the proper two-pass.
     """
+    if audio_is_silent(input_path):
+        print("  audio is silent — skipping loudness normalization")
+        subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-nostats", "-i", str(input_path),
+             "-c", "copy", "-movflags", "+faststart", str(output_path)],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        return True
+
     if preview:
         # One-pass approximation — faster, slightly less accurate.
         filter_str = f"loudnorm=I={LOUDNORM_I}:TP={LOUDNORM_TP}:LRA={LOUDNORM_LRA}"
