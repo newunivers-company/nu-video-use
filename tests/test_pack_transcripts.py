@@ -1,0 +1,122 @@
+"""`takes_packed.md` is the LLM's primary reading view of the footage.
+
+If phrase grouping breaks, the editor sub-agent picks cuts from wrong time
+ranges — and the resulting EDL looks perfectly plausible. There is no visual
+signal that anything went wrong until you watch the render.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+import pack_transcripts as pt
+from conftest import make_transcript
+
+
+def phrases_of(spec, silence_threshold: float = 0.5):
+    return pt.group_into_phrases(make_transcript(spec)["words"], silence_threshold)
+
+
+# -------- Phrase grouping ----------------------------------------------------
+
+
+def test_short_gaps_stay_in_one_phrase():
+    phrases = phrases_of([("one", 0.0, 0.3), ("two", 0.4, 0.7), ("three", 0.8, 1.1)])
+    assert len(phrases) == 1
+    assert phrases[0]["text"] == "one two three"
+    assert phrases[0]["start"] == pytest.approx(0.0)
+    assert phrases[0]["end"] == pytest.approx(1.1)
+
+
+def test_long_silence_breaks_the_phrase():
+    phrases = phrases_of([("before", 0.0, 0.3), ("after", 2.0, 2.3)])
+    assert len(phrases) == 2, "a 1.7s gap must split the phrase"
+    assert phrases[0]["text"] == "before"
+    assert phrases[1]["text"] == "after"
+    assert phrases[1]["start"] == pytest.approx(2.0)
+
+
+def test_gap_exactly_at_threshold_breaks():
+    """Boundary condition — the rule is >= threshold, not > threshold."""
+    phrases = phrases_of([("a", 0.0, 0.5), ("b", 1.0, 1.5)], silence_threshold=0.5)
+    assert len(phrases) == 2
+
+
+def test_speaker_change_breaks_the_phrase_even_without_a_gap():
+    """Interview footage cuts on speaker handoffs; the packed view has to show
+    them as separate phrases or the editor cannot address them."""
+    phrases = phrases_of(
+        [("hello", 0.0, 0.3, "speaker_0"), ("hi", 0.35, 0.6, "speaker_1")]
+    )
+    assert len(phrases) == 2
+    assert phrases[0]["speaker_id"] == "speaker_0"
+    assert phrases[1]["speaker_id"] == "speaker_1"
+
+
+def test_audio_events_are_preserved_and_parenthesized():
+    """`(laughs)` marks a beat — Cut craft says extend past it, so it has to
+    survive into the packed view."""
+    phrases = phrases_of([("funny", 0.0, 0.4), ("(laughs)", 0.5, 1.0)])
+    assert "(laughs)" in phrases[0]["text"]
+
+
+def test_punctuation_spacing_is_normalized():
+    phrases = phrases_of([("Hello", 0.0, 0.3), (",", 0.3, 0.31), ("world", 0.35, 0.6)])
+    assert phrases[0]["text"] == "Hello, world"
+
+
+def test_empty_transcript_produces_no_phrases():
+    assert pt.group_into_phrases([], 0.5) == []
+
+
+# -------- Markdown rendering -------------------------------------------------
+
+
+def test_packed_markdown_carries_time_ranges_and_speaker_tags(tmp_path):
+    edit_dir = tmp_path / "edit"
+    make_transcript(
+        [("Ninety", 2.52, 2.9, "speaker_0"), ("percent", 2.95, 3.4, "speaker_0")],
+        edit_dir / "transcripts" / "C0103.json",
+    )
+
+    entries = [pt.pack_one_file(edit_dir / "transcripts" / "C0103.json", 0.5)]
+    md = pt.render_markdown(entries, 0.5)
+
+    assert "## C0103" in md
+    assert "[002.52-003.40] S0 Ninety percent" in md, md
+
+
+def test_packed_output_is_utf8_and_round_trips_korean(tmp_path):
+    """Regression for the cp1252 encoding crash (upstream #10), and the
+    baseline requirement for editing Korean footage at all."""
+    edit_dir = tmp_path / "edit"
+    make_transcript(
+        [("안녕하세요", 0.0, 0.6), ("반갑습니다", 0.7, 1.4), ("—", 1.5, 1.6)],
+        edit_dir / "transcripts" / "KR.json",
+    )
+
+    entries = [pt.pack_one_file(edit_dir / "transcripts" / "KR.json", 0.5)]
+    md = pt.render_markdown(entries, 0.5)
+    out = edit_dir / "takes_packed.md"
+    out.write_text(md, encoding="utf-8")
+
+    reread = out.read_text(encoding="utf-8")
+    assert "안녕하세요 반갑습니다" in reread
+    assert "≥" in reread, "the header's ≥ glyph must survive the write"
+
+
+# -------- Duration formatting ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "seconds,expected",
+    [(0.0, "0.0s"), (43.0, "43.0s"), (59.9, "59.9s"), (60.0, "1m 00.0s"), (125.5, "2m 05.5s")],
+)
+def test_duration_formatting(seconds, expected):
+    assert pt.format_duration(seconds) == expected
+
+
+def test_time_formatting_is_fixed_width_for_alignment():
+    assert pt.format_time(2.52) == "002.52"
+    assert pt.format_time(123.456) == "123.46"
+    assert len(pt.format_time(2.52)) == len(pt.format_time(123.456))

@@ -12,6 +12,13 @@ dependencies = [
 
 [project.optional-dependencies]
 animations = ["manim"]
+dev = ["pytest>=8.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "e2e: end-to-end render through real ffmpeg (slow; deselect with -m 'not e2e')",
+]
 
 [build-system]
 requires = ["setuptools>=61.0"]

@@ -68,6 +68,16 @@ cp .env.example .env
 $EDITOR .env                    # ELEVENLABS_API_KEY=...
 ```
 
+## Tests
+
+```bash
+uv sync --extra dev
+uv run pytest                 # everything, ~25s
+uv run pytest -m "not e2e"    # unit only, ~2s
+```
+
+Clips are synthesized with ffmpeg's `lavfi` sources and transcripts are hand-built in Scribe's schema, so the suite never calls the ElevenLabs API or spends a credit. It covers the Hard Rules that fail silently — subtitle ordering, lossless concat, 30ms fades, overlay PTS shift, output-timeline SRT offsets — plus the output canvas, auto-grade bounds, and HDR tone mapping.
+
 ## How it works
 
 The LLM never watches the video. It **reads** it — through two layers that together give it everything it needs to cut with word-boundary precision.
