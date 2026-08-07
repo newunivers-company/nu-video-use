@@ -131,8 +131,8 @@ def is_hdr_source(video: Path) -> bool:
         return False
 
 
-def is_portrait_source(video: Path) -> bool:
-    """Return True if the video's height > width (portrait / vertical)."""
+def probe_dimensions(video: Path) -> tuple[int, int] | None:
+    """Return (width, height) of the first video stream, or None if unreadable."""
     try:
         out = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -141,9 +141,120 @@ def is_portrait_source(video: Path) -> bool:
             capture_output=True, text=True, check=True,
         )
         w, h = map(int, out.stdout.strip().split(","))
-        return h > w
+        return w, h
+    except Exception:
+        return None
+
+
+def is_portrait_source(video: Path) -> bool:
+    """Return True if the video's height > width (portrait / vertical)."""
+    dims = probe_dimensions(video)
+    return bool(dims and dims[1] > dims[0])
+
+
+def probe_fps(video: Path) -> float | None:
+    """Return the video stream's average frame rate, or None if unreadable."""
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=r_frame_rate",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(video)],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        num, _, den = out.partition("/")
+        fps = float(num) / float(den or 1)
+        return fps if 0 < fps <= 480 else None
+    except Exception:
+        return None
+
+
+def has_audio_stream(video: Path) -> bool:
+    """Return True if the file carries at least one audio stream.
+
+    B-roll, screen captures and exported animations frequently have none, and
+    an unconditional `-map 0:a` turns that into a hard ffmpeg failure.
+    """
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a",
+             "-show_entries", "stream=index", "-of", "csv=p=0", str(video)],
+            capture_output=True, text=True, check=True,
+        )
+        return bool(out.stdout.strip())
     except Exception:
         return False
+
+
+# -------- Output canvas ------------------------------------------------------
+#
+# Every segment must be encoded onto the SAME canvas at the SAME frame rate.
+# The concat step is a stream copy (Rule 2), and the concat demuxer does not
+# reconcile mismatched resolutions or timebases — it produces a file that
+# plays back wrong rather than an error. So a single vertical insert dropped
+# into a landscape edit, or one 30fps screen recording among 24fps camera
+# takes, silently corrupts the render unless the canvas is pinned up front.
+
+DEFAULT_FPS = 24
+DRAFT_LONG_EDGE = 1280
+
+
+def _even(n: int) -> int:
+    """h264 + yuv420p require even dimensions."""
+    return n if n % 2 == 0 else n + 1
+
+
+def scale_canvas_for_draft(width: int, height: int) -> tuple[int, int]:
+    """Shrink the canvas so its long edge is 1280, preserving aspect."""
+    long_edge = max(width, height)
+    if long_edge <= DRAFT_LONG_EDGE:
+        return width, height
+    factor = DRAFT_LONG_EDGE / long_edge
+    return _even(round(width * factor)), _even(round(height * factor))
+
+
+def resolve_output_spec(edl: dict, edit_dir: Path, draft: bool = False) -> tuple[int, int, int]:
+    """Decide the (width, height, fps) every segment gets encoded to.
+
+    The EDL's optional `output` block wins. Otherwise the canvas is derived
+    from the first source's orientation (1920×1080 or 1080×1920) and the frame
+    rate from the first source, so a 30fps screen recording is not silently
+    conformed to 24fps judder.
+    """
+    spec = edl.get("output") or {}
+    ranges = edl.get("ranges") or []
+
+    width = height = None
+    fps: float | None = None
+    if ranges:
+        first = resolve_path(edl["sources"][ranges[0]["source"]], edit_dir)
+        dims = probe_dimensions(first)
+        if dims:
+            width, height = (1080, 1920) if dims[1] > dims[0] else (1920, 1080)
+        fps = probe_fps(first)
+
+    width = int(spec.get("width") or width or 1920)
+    height = int(spec.get("height") or height or 1080)
+    out_fps = int(round(float(spec.get("fps") or fps or DEFAULT_FPS)))
+
+    if draft:
+        width, height = scale_canvas_for_draft(width, height)
+
+    return _even(width), _even(height), max(1, out_fps)
+
+
+def build_scale_filter(width: int, height: int) -> str:
+    """Fit inside the canvas, then pad to fill it exactly.
+
+    Fitting (rather than stretching) preserves each source's aspect ratio, so a
+    4:3 insert pillarboxes instead of distorting; padding guarantees every
+    segment leaves the encoder at identical dimensions, which is what makes the
+    lossless concat safe.
+    """
+    return (
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
+        f"setsar=1"
+    )
 
 
 # -------- Per-segment extraction (Rule 2 + Rule 3) --------------------------
@@ -157,29 +268,38 @@ def extract_segment(
     out_path: Path,
     preview: bool = False,
     draft: bool = False,
+    canvas: tuple[int, int] | None = None,
+    fps: int | None = None,
 ) -> None:
     """Extract a cut range as its own MP4 with grade + 30ms audio fades baked in.
 
-    `-ss` before `-i` for fast accurate seeking. Scale to 1080p from 4K.
-    Portrait sources (height > width) are scaled by height to preserve orientation.
+    `-ss` before `-i` for fast accurate seeking. Every segment is fitted and
+    padded onto the same `canvas` at the same `fps` so the downstream concat
+    can stream-copy safely. When `canvas`/`fps` are omitted they are derived
+    from this source alone, which is only correct for a single-source edit.
+
+    A source with no audio track gets a generated silent one, so mixing
+    B-roll or exported animations into a talking-head edit does not fail.
 
     Quality ladder:
-      - final (default): 1080p libx264 fast CRF 20
-      - preview:         1080p libx264 medium CRF 22 (evaluable for QC)
-      - draft:           720p libx264 ultrafast CRF 28 (cut-point check only)
+      - final (default): full canvas, libx264 fast CRF 20
+      - preview:         full canvas, libx264 medium CRF 22 (evaluable for QC)
+      - draft:           1280 long edge, libx264 ultrafast CRF 28 (cuts only)
     """
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    portrait = is_portrait_source(source)
-    if draft:
-        scale = "scale=-2:1280" if portrait else "scale=1280:-2"
+    if canvas is None:
+        width, height = (1080, 1920) if is_portrait_source(source) else (1920, 1080)
+        if draft:
+            width, height = scale_canvas_for_draft(width, height)
     else:
-        scale = "scale=-2:1920" if portrait else "scale=1920:-2"
+        width, height = canvas
+    out_fps = fps or DEFAULT_FPS
 
     vf_parts: list[str] = []
     if is_hdr_source(source):
         vf_parts.append(TONEMAP_CHAIN)
-    vf_parts.append(scale)
+    vf_parts.append(build_scale_filter(width, height))
     if grade_filter:
         vf_parts.append(grade_filter)
     vf = ",".join(vf_parts)
@@ -195,15 +315,20 @@ def extract_segment(
     else:
         preset, crf = "fast", "20"
 
-    cmd = [
-        "ffmpeg", "-y",
-        "-ss", f"{seg_start:.3f}",
-        "-i", str(source),
+    cmd = ["ffmpeg", "-y", "-ss", f"{seg_start:.3f}", "-i", str(source)]
+
+    silent_source = not has_audio_stream(source)
+    if silent_source:
+        cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+
+    cmd += [
         "-t", f"{duration:.3f}",
+        "-map", "0:v:0",
+        "-map", "1:a:0" if silent_source else "0:a:0",
         "-vf", vf,
         "-af", af,
         "-c:v", "libx264", "-preset", preset, "-crf", crf,
-        "-pix_fmt", "yuv420p", "-r", "24",
+        "-pix_fmt", "yuv420p", "-r", str(out_fps),
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
         "-movflags", "+faststart",
         str(out_path),
@@ -234,10 +359,26 @@ def extract_all_segments(
     ranges = edl["ranges"]
     sources = edl["sources"]
 
+    width, height, fps = resolve_output_spec(edl, edit_dir, draft=draft)
+
     seg_paths: list[Path] = []
     print(f"extracting {len(ranges)} segment(s) → {clips_dir.name}/")
+    print(f"  canvas: {width}x{height} @ {fps}fps")
     if is_auto:
         print("  (auto-grade per segment: analyzing each range)")
+
+    # Mixed orientations still render — every segment is fitted and padded onto
+    # the same canvas — but the letterboxing is a decision the editor should
+    # make knowingly, not discover in the preview.
+    orientations = {
+        "portrait" if is_portrait_source(resolve_path(sources[r["source"]], edit_dir))
+        else "landscape"
+        for r in ranges
+    }
+    if len(orientations) > 1:
+        print(f"  note: sources mix {' and '.join(sorted(orientations))} orientations — "
+              f"the minority will be padded to fit {width}x{height}")
+
     for i, r in enumerate(ranges):
         src_name = r["source"]
         src_path = resolve_path(sources[src_name], edit_dir)
@@ -255,7 +396,10 @@ def extract_all_segments(
         print(f"  [{i:02d}] {src_name}  {start:7.2f}-{end:7.2f}  ({duration:5.2f}s)  {note}")
         if is_auto:
             print(f"        grade: {seg_filter or '(none)'}")
-        extract_segment(src_path, start, duration, seg_filter, out_path, preview=preview, draft=draft)
+        extract_segment(
+            src_path, start, duration, seg_filter, out_path,
+            preview=preview, draft=draft, canvas=(width, height), fps=fps,
+        )
         seg_paths.append(out_path)
 
     return seg_paths
@@ -289,6 +433,191 @@ def concat_segments(segment_paths: list[Path], out_path: Path, edit_dir: Path) -
 PUNCT_BREAK = set(".,!?;:")
 
 
+# -------- Script-aware subtitle styling -------------------------------------
+#
+# The shipped `bold-overlay` style — 2-word UPPERCASE chunks in Helvetica — is
+# built around Latin text and breaks in two ways on Korean, Japanese or
+# Chinese footage:
+#
+#   1. Helvetica has no Hangul or Han coverage, so libass falls back to
+#      whatever it can find and frequently renders tofu boxes.
+#   2. Chunking by word count ignores that CJK glyphs are full-width and carry
+#      far more meaning per character. Two Korean 어절 can run twice the
+#      on-screen width of two English words, so a fixed 2-word rule produces
+#      lines that overflow the frame.
+#
+# So the caption style is derived from the script of the transcript itself,
+# and any of it can be overridden per-project via the EDL's `subtitle_style`.
+
+CJK_RANGES = (
+    (0x1100, 0x11FF),   # Hangul Jamo
+    (0x3040, 0x30FF),   # Hiragana + Katakana
+    (0x3130, 0x318F),   # Hangul Compatibility Jamo
+    (0x3400, 0x4DBF),   # CJK Unified Ideographs Extension A
+    (0x4E00, 0x9FFF),   # CJK Unified Ideographs
+    (0xA960, 0xA97F),   # Hangul Jamo Extended-A
+    (0xAC00, 0xD7A3),   # Hangul Syllables
+    (0xD7B0, 0xD7FF),   # Hangul Jamo Extended-B
+    (0xF900, 0xFAFF),   # CJK Compatibility Ideographs
+)
+
+# Ordered by preference. Korean-specific families first: the pan-CJK fallback
+# renders Hangul correctly but picks Japanese glyph variants for shared Han
+# characters, which looks subtly wrong in Korean captions.
+CJK_FAMILY_PREFERENCES = (
+    "Noto Sans CJK KR",
+    "Noto Sans KR",
+    "NanumGothic",
+    "NanumBarunGothic",
+    "Source Han Sans KR",
+    "Apple SD Gothic Neo",
+    "AppleGothic",
+    "Malgun Gothic",
+    "Noto Sans CJK JP",
+)
+
+# Last-resort family names when fontconfig is unavailable (macOS ships none).
+PLATFORM_CJK_FALLBACK = {
+    "darwin": "Apple SD Gothic Neo",
+    "win32": "Malgun Gothic",
+}
+
+# Per-script caption defaults.
+#
+# `max_chars` for CJK is 14: Korean and Japanese broadcast subtitle practice
+# caps a line around 13-16 full-width characters, beyond which the viewer
+# cannot read it inside a two-second cue. For Latin it is a generous safety
+# valve rather than the primary rule — the 2-word count almost always fires
+# first, and 28 characters only trips on unusually long pairs.
+SCRIPT_DEFAULTS: dict[str, dict] = {
+    "latin": {"case": "upper", "max_words": 2, "max_chars": 28},
+    "cjk": {"case": "none", "max_words": 4, "max_chars": 14},
+}
+
+
+def _is_cjk_char(ch: str) -> bool:
+    cp = ord(ch)
+    return any(lo <= cp <= hi for lo, hi in CJK_RANGES)
+
+
+def detect_script(text: str) -> str:
+    """Classify text as 'cjk' or 'latin' by the share of CJK characters.
+
+    A threshold rather than "any CJK character" so a single borrowed word or
+    a stray symbol in an English transcript does not flip the whole style.
+    """
+    meaningful = [c for c in text if c.isalpha() or _is_cjk_char(c)]
+    if not meaningful:
+        return "latin"
+    cjk = sum(1 for c in meaningful if _is_cjk_char(c))
+    return "cjk" if cjk / len(meaningful) >= 0.2 else "latin"
+
+
+def _installed_families(lang: str | None = None) -> set[str]:
+    """Font families fontconfig reports as installed, optionally for a language.
+
+    Returns an empty set when fontconfig is missing, which is the normal case
+    on macOS — callers fall back to a platform default family name and let
+    libass resolve it.
+    """
+    cmd = ["fc-list"]
+    if lang:
+        cmd.append(f":lang={lang}")
+    cmd.append("family")
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+    except (subprocess.CalledProcessError, OSError):
+        return set()
+
+    families: set[str] = set()
+    for line in out.splitlines():
+        for alias in line.split(","):
+            alias = alias.strip()
+            if alias:
+                families.add(alias)
+    return families
+
+
+def resolve_subtitle_font(script: str) -> str:
+    """Pick a caption font family that can actually render the script."""
+    if script != "cjk":
+        return "Helvetica"
+
+    installed = _installed_families("ko")
+    for family in CJK_FAMILY_PREFERENCES:
+        if family in installed:
+            return family
+    if installed:
+        return sorted(installed)[0]
+    return PLATFORM_CJK_FALLBACK.get(sys.platform, "Noto Sans CJK KR")
+
+
+def resolve_subtitle_style(script: str, overrides: dict | None = None) -> dict:
+    """Merge script defaults with the EDL's optional `subtitle_style` block."""
+    style = {
+        "font": resolve_subtitle_font(script),
+        "font_size": 18,
+        "bold": True,
+        "outline": 2,
+        "margin_v": 90,
+        "script": script,
+        **SCRIPT_DEFAULTS.get(script, SCRIPT_DEFAULTS["latin"]),
+    }
+    for key, value in (overrides or {}).items():
+        if value is not None:
+            style[key] = value
+    return style
+
+
+def build_force_style(style: dict) -> str:
+    """Render a style dict into an ffmpeg `subtitles=force_style` string.
+
+    MarginV stays a platform safe-zone rule (see SUB_FORCE_STYLE) regardless
+    of script — it is about where the platform UI sits, not about the font.
+    """
+    return (
+        f"FontName={style['font']},"
+        f"FontSize={int(style['font_size'])},"
+        f"Bold={1 if style.get('bold', True) else 0},"
+        "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H00000000,"
+        f"BorderStyle=1,Outline={int(style.get('outline', 2))},Shadow=0,"
+        f"Alignment=2,MarginV={int(style['margin_v'])}"
+    )
+
+
+def _chunk_words(words: list[dict], max_words: int, max_chars: int) -> list[list[dict]]:
+    """Group words into caption chunks bounded by word count AND line length.
+
+    Breaks early on sentence-ending punctuation: a cue that straddles a
+    sentence boundary reads as a stumble on screen.
+    """
+    chunks: list[list[dict]] = []
+    current: list[dict] = []
+    current_len = 0
+
+    for w in words:
+        text = (w.get("text") or "").strip()
+        if not text:
+            continue
+
+        projected = current_len + (1 if current else 0) + len(text)
+        if current and (len(current) >= max_words or projected > max_chars):
+            chunks.append(current)
+            current, current_len = [], 0
+            projected = len(text)
+
+        current.append(w)
+        current_len = projected
+
+        if text[-1] in PUNCT_BREAK:
+            chunks.append(current)
+            current, current_len = [], 0
+
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 def _srt_timestamp(seconds: float) -> str:
     total_ms = int(round(seconds * 1000))
     h, rem = divmod(total_ms, 3600_000)
@@ -312,15 +641,32 @@ def _words_in_range(transcript: dict, t_start: float, t_end: float) -> list[dict
     return out
 
 
-def build_master_srt(edl: dict, edit_dir: Path, out_path: Path) -> None:
+def build_master_srt(edl: dict, edit_dir: Path, out_path: Path) -> dict:
     """Build an output-timeline SRT from per-source transcripts.
 
-    - 2-word chunks (break on any punctuation in between)
-    - UPPERCASE text
+    - Chunk size and casing come from the transcript's script (Latin gets the
+      shipped 2-word UPPERCASE style; CJK gets character-budgeted natural case)
     - Output times computed as word.start - segment_start + segment_offset
+
+    Returns the resolved subtitle style so the caller can build a matching
+    `force_style` for the burn-in pass.
     """
     transcripts_dir = edit_dir / "transcripts"
     sources = edl["sources"]
+
+    # Detect the script once, from the whole edit — a caption style that
+    # changed partway through the video would read as a mistake.
+    sampled: list[str] = []
+    for name in {r["source"] for r in edl["ranges"]}:
+        tr_path = transcripts_dir / f"{name}.json"
+        if tr_path.exists():
+            data = json.loads(tr_path.read_text(encoding="utf-8"))
+            sampled.append(data.get("text") or "")
+    script = detect_script(" ".join(sampled))
+    style = resolve_subtitle_style(script, edl.get("subtitle_style"))
+    max_words = int(style["max_words"])
+    max_chars = int(style["max_chars"])
+    uppercase = style.get("case") == "upper"
 
     entries: list[tuple[float, float, str]] = []
     seg_offset = 0.0
@@ -337,24 +683,9 @@ def build_master_srt(edl: dict, edit_dir: Path, out_path: Path) -> None:
             seg_offset += seg_duration
             continue
 
-        transcript = json.loads(tr_path.read_text())
+        transcript = json.loads(tr_path.read_text(encoding="utf-8"))
         words_in_seg = _words_in_range(transcript, seg_start, seg_end)
-
-        # Group into 2-word chunks, break on punctuation
-        chunks: list[list[dict]] = []
-        current: list[dict] = []
-        for w in words_in_seg:
-            text = (w.get("text") or "").strip()
-            if not text:
-                continue
-            current.append(w)
-            # Break if the current text ends in punctuation or we hit 2 words
-            ends_in_punct = bool(text) and text[-1] in PUNCT_BREAK
-            if len(current) >= 2 or ends_in_punct:
-                chunks.append(current)
-                current = []
-        if current:
-            chunks.append(current)
+        chunks = _chunk_words(words_in_seg, max_words, max_chars)
 
         for chunk in chunks:
             local_start = max(seg_start, chunk[0].get("start", seg_start))
@@ -365,9 +696,10 @@ def build_master_srt(edl: dict, edit_dir: Path, out_path: Path) -> None:
                 out_end = out_start + 0.4
             text = " ".join((w.get("text") or "").strip() for w in chunk)
             text = re.sub(r"\s+", " ", text).strip()
-            # Strip trailing punctuation for cleaner uppercase look
+            # Strip trailing separators for a cleaner caption line
             text = text.rstrip(",;:")
-            text = text.upper()
+            if uppercase:
+                text = text.upper()
             entries.append((out_start, out_end, text))
 
         seg_offset += seg_duration
@@ -380,8 +712,11 @@ def build_master_srt(edl: dict, edit_dir: Path, out_path: Path) -> None:
         lines.append(f"{_srt_timestamp(a)} --> {_srt_timestamp(b)}")
         lines.append(t)
         lines.append("")
-    out_path.write_text("\n".join(lines))
+    out_path.write_text("\n".join(lines), encoding="utf-8")
     print(f"master SRT → {out_path.name} ({len(entries)} cues)")
+    print(f"  script: {script}  font: {style['font']}  "
+          f"chunk: ≤{max_words} words / ≤{max_chars} chars  case: {style['case']}")
+    return style
 
 
 # -------- Loudness normalization (social-ready audio) -----------------------
@@ -493,12 +828,31 @@ def apply_loudnorm_two_pass(
 # -------- Final compositing (Rule 1 + Rule 4) -------------------------------
 
 
+def force_style_for_srt(srt_path: Path, overrides: dict | None = None) -> str:
+    """Derive a burn-in style from an SRT's own text.
+
+    Used when the EDL points at a subtitle file we did not generate — the
+    caption font still has to cover whatever script is actually in it.
+    """
+    try:
+        raw = srt_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return SUB_FORCE_STYLE
+    # Drop cue numbers and timing lines so only caption text is classified.
+    text = " ".join(
+        line for line in raw.splitlines()
+        if "-->" not in line and not line.strip().isdigit()
+    )
+    return build_force_style(resolve_subtitle_style(detect_script(text), overrides))
+
+
 def build_final_composite(
     base_path: Path,
     overlays: list[dict],
     subtitles_path: Path | None,
     out_path: Path,
     edit_dir: Path,
+    force_style: str | None = None,
 ) -> None:
     """Final pass: base → overlays (PTS-shifted) → subtitles LAST → out.
 
@@ -538,8 +892,9 @@ def build_final_composite(
     # Subtitles LAST — Rule 1
     if has_subs:
         subs_abs = str(subtitles_path.resolve()).replace(":", r"\:").replace("'", r"\'")
+        style = force_style or SUB_FORCE_STYLE
         filter_parts.append(
-            f"{current}subtitles='{subs_abs}':force_style='{SUB_FORCE_STYLE}'[outv]"
+            f"{current}subtitles='{subs_abs}':force_style='{style}'[outv]"
         )
         out_label = "[outv]"
     else:
@@ -557,10 +912,17 @@ def build_final_composite(
         *inputs,
         "-filter_complex", filter_complex,
         "-map", out_label,
-        "-map", "0:a",
+    ]
+    # The base normally has audio because extract_segment guarantees it, but a
+    # hand-assembled base must not turn into a hard ffmpeg failure here.
+    if has_audio_stream(base_path):
+        cmd += ["-map", "0:a", "-c:a", "copy"]
+    else:
+        print("  note: base has no audio track — rendering video only")
+
+    cmd += [
         "-c:v", "libx264", "-preset", "fast", "-crf", "18",
         "-pix_fmt", "yuv420p",
-        "-c:a", "copy",
         "-movflags", "+faststart",
         str(out_path),
     ]
@@ -626,29 +988,40 @@ def main() -> None:
     base_path = edit_dir / base_name
     concat_segments(segment_paths, base_path, edit_dir)
 
-    # 3. Subtitles: build if requested, resolve final path
+    # 3. Subtitles: build if requested, resolve final path + burn-in style
     subs_path: Path | None = None
+    force_style: str | None = None
     if not args.no_subtitles:
         if args.build_subtitles:
             subs_path = edit_dir / "master.srt"
-            build_master_srt(edl, edit_dir, subs_path)
+            force_style = build_force_style(build_master_srt(edl, edit_dir, subs_path))
         elif edl.get("subtitles"):
             subs_path = resolve_path(edl["subtitles"], edit_dir)
             if not subs_path.exists():
                 print(f"warning: subtitles path in EDL does not exist: {subs_path}")
                 subs_path = None
+            else:
+                force_style = force_style_for_srt(subs_path, edl.get("subtitle_style"))
 
     # 4. Composite (overlays + subtitles LAST) → intermediate (pre-loudnorm) path
     overlays = edl.get("overlays") or []
     if args.no_loudnorm:
         # Composite directly to final output
-        build_final_composite(base_path, overlays, subs_path, out_path, edit_dir)
+        build_final_composite(
+            base_path, overlays, subs_path, out_path, edit_dir, force_style=force_style
+        )
     else:
         # Composite to a temp file, then run loudnorm → final output
         tmp_composite = out_path.with_suffix(".prenorm.mp4")
-        build_final_composite(base_path, overlays, subs_path, tmp_composite, edit_dir)
+        build_final_composite(
+            base_path, overlays, subs_path, tmp_composite, edit_dir, force_style=force_style
+        )
         print("loudness normalization → social-ready (-14 LUFS / -1 dBTP / LRA 11)")
-        apply_loudnorm_two_pass(tmp_composite, out_path, preview=args.draft)
+        # Both throwaway modes take the fast one-pass approximation; only a
+        # final render pays for the measurement pass.
+        apply_loudnorm_two_pass(
+            tmp_composite, out_path, preview=args.preview or args.draft
+        )
         tmp_composite.unlink(missing_ok=True)
 
     size_mb = out_path.stat().st_size / (1024 * 1024)
