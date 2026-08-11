@@ -461,7 +461,7 @@ def diarize_many(
     sources: list[Path],
     transcript_paths: list[Path],
     num_speakers: int | None = None,
-    threshold: float = 0.65,
+    threshold: float = 0.75,
     worker_python: str | None = None,
     stems: dict[Path, Path] | None = None,
 ) -> int:
@@ -493,12 +493,18 @@ def tag_events_many(
     it" — and no local ASR engine emits them, which was the last thing only
     Scribe could do. Filled here with an AudioSet classifier.
 
-    Also records `music_coverage`: this project's material is heavily scored,
-    and background music is what makes silence-based cut candidates untrustworthy.
+    Always runs on the **mix**, never on a vocals stem, even when one exists.
+    Two reasons. The `music_coverage` diagnostic exists to warn that the mix has
+    music sitting in the gaps — measuring it on a stem that had the music removed
+    reports 0% every time and destroys the signal. And applause or crying often
+    live in the ambience the separator strips out.
     """
+    if stems:
+        print("  (event tagging uses the original mix, not the stems — "
+              "music_coverage has to describe what actually plays)")
     return _postprocess_many(
         "asr_events_worker.py", sources, transcript_paths, worker_python,
-        extra=["--threshold", str(threshold)], label="event tagging", stems=stems)
+        extra=["--threshold", str(threshold)], label="event tagging", stems=None)
 
 
 def _postprocess_many(

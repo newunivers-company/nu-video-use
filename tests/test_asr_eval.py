@@ -126,6 +126,47 @@ def test_summarize_skips_missing_values():
     assert s["n_scored"] == 1          # cer 이 있는 행만
 
 
+def test_event_tagging_ignores_stems(monkeypatch, tmp_path):
+    """이벤트 태깅은 스템이 있어도 믹스를 써야 한다.
+
+    music_coverage 는 '재생되는 오디오에 음악이 깔려 있다' 를 경고하려고 있는
+    값이다. 음악을 제거한 스템에서 재면 항상 0% 가 나와 신호가 죽는다. 실제로
+    그렇게 측정한 탓에 음악-간격 상관이 r=-0.169 로 나왔고, 믹스로 바로잡자
+    r=-0.585 가 됐다.
+    """
+    import asr_local
+
+    seen = {}
+
+    def fake(worker_name, sources, transcript_paths, worker_python, extra, label,
+             stems=None):
+        seen["stems"] = stems
+        return len(sources)
+
+    monkeypatch.setattr(asr_local, "_postprocess_many", fake)
+    src, tr = tmp_path / "a.mp4", tmp_path / "a.json"
+    asr_local.tag_events_many([src], [tr], stems={src: tmp_path / "a.vocals.wav"})
+    assert seen["stems"] is None, "이벤트 태깅에 스템이 전달됐습니다"
+
+
+def test_diarization_does_use_stems(monkeypatch, tmp_path):
+    """반대로 화자 분리는 스템이 도움이 된다 — 음악이 임베딩을 흐린다."""
+    import asr_local
+
+    seen = {}
+
+    def fake(worker_name, sources, transcript_paths, worker_python, extra, label,
+             stems=None):
+        seen["stems"] = stems
+        return len(sources)
+
+    monkeypatch.setattr(asr_local, "_postprocess_many", fake)
+    src = tmp_path / "a.mp4"
+    stem = tmp_path / "a.vocals.wav"
+    asr_local.diarize_many([src], [tmp_path / "a.json"], stems={src: stem})
+    assert seen["stems"] == {src: stem}
+
+
 def test_evaluate_reads_reference_confidence(tmp_path):
     tr = tmp_path / "transcripts"
     tr.mkdir()

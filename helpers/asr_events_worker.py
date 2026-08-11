@@ -67,6 +67,30 @@ def read_wav16k(path: str) -> np.ndarray:
     return pcm
 
 
+def drop_overlapping_speech(
+    spans: list[tuple[float, float, str, float]],
+    spoken: list[tuple[float, float]],
+) -> list[tuple[float, float, str, float]]:
+    """전사된 단어와 겹치는 이벤트를 버린다.
+
+    측정: 필터 없이 돌리면 검출된 이벤트의 **85% 가 단어와 겹쳤고**, 이벤트 구간의
+    스펙트럼 평탄도(0.040)가 말소리(0.036)와 사실상 같았다. 진짜 한숨·숨소리는
+    광대역 잡음이라 평탄도가 훨씬 높아야 한다 — 분류기가 대부분 말소리에 반응하고
+    있었다는 뜻이다. 임계값을 0.20→0.60 으로 올려도 겹침 비율은 81~85% 로 줄지
+    않아, 임계로는 해결되지 않는 실패 모드였다.
+
+    필터를 적용하면 이벤트 수는 26 → 4 로 줄지만 남은 것들의 평탄도가 0.067 로
+    말소리(0.030)의 2.2배가 되어, 비로소 비언어음의 서명을 갖는다.
+
+    video-use 는 이벤트를 **비트 신호**로 쓴다("웃음 자체가 비트다"). 대사 위에
+    찍힌 가짜 비트는 편집을 오도하므로 재현율보다 정밀도를 택한다.
+    """
+    def overlaps(a: float, b: float) -> bool:
+        return any(not (we <= a or ws >= b) for ws, we in spoken)
+
+    return [(s, e, lab, sc) for s, e, lab, sc in spans if not overlaps(s, e)]
+
+
 def merge_spans(spans: list[tuple[float, float, str, float]],
                 gap: float = 0.35) -> list[tuple[float, float, str, float]]:
     """같은 라벨이 이어지면 하나로 합친다. 창을 밀며 보므로 중복이 많다."""
@@ -149,9 +173,13 @@ def _tag_one(job, fe, model, id2label, torch, device, args, job_i, n_jobs) -> No
                               BEAT_EVENTS[label], float(probs[idx])))
 
     merged = merge_spans(spans)
+    spoken = [(w["start"], w["end"]) for w in payload["words"] if w["type"] == "word"]
+    kept = drop_overlapping_speech(merged, spoken)
+    dropped = len(merged) - len(kept)
+
     events = [{"text": f"({lab})", "start": round(s, 3), "end": round(e, 3),
                "type": "audio_event", "speaker_id": None, "confidence": round(sc, 3)}
-              for s, e, lab, sc in merged]
+              for s, e, lab, sc in kept]
 
     # 기존 엔트리와 시간순으로 병합한다. pack_transcripts 는 audio_event 를
     # 구문 텍스트에 포함시키므로 순서가 곧 읽는 순서가 된다.
@@ -171,6 +199,7 @@ def _tag_one(job, fe, model, id2label, torch, device, args, job_i, n_jobs) -> No
         "hop_s": args.hop,
         "threshold": args.threshold,
         "n_events": len(events),
+        "n_dropped_overlapping_speech": dropped,
         "labels": sorted({e["text"] for e in events}),
         "music_coverage": round(music_ratio, 2),
         "music_note": ("배경음악이 우세합니다 — 침묵 기반 컷 후보를 신뢰하지 마세요"
