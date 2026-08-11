@@ -26,9 +26,15 @@ import sys
 import tempfile
 import wave
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
+
+try:
+    from validate_edl import validate_edl
+except ImportError:
+    from helpers.validate_edl import validate_edl
 
 SR = 48000
 
@@ -312,7 +318,20 @@ def check_caption_visibility(out: Path, srt: Path | None, rep: Report) -> None:
     off = [band_std(t) for t in gaps[:6]]
     off = [x for x in off if x is not None]
 
+    # Dense subtitles may have no 400ms internal gap. Try the clean head/tail
+    # instead of silently declaring the check inconclusive.
+    if not off:
+        duration = float(probe(out, "format=duration")["format"]["duration"])
+        fallback_times = []
+        if cues[0][0] >= 0.20:
+            fallback_times.append(max(0.02, cues[0][0] / 2))
+        if duration - cues[-1][1] >= 0.20:
+            fallback_times.append((duration + cues[-1][1]) / 2)
+        off = [band_std(t) for t in fallback_times[:2]]
+        off = [x for x in off if x is not None]
+
     if not on:
+        rep.warn("caption_visibility", "자막 구간 프레임을 샘플링할 수 없습니다")
         return
     rep.measures["caption_band_std_on"] = round(float(np.mean(on)), 4)
     if off:
@@ -322,10 +341,19 @@ def check_caption_visibility(out: Path, srt: Path | None, rep: Report) -> None:
                      f"자막 구간의 하단 띠 분산({np.mean(on):.3f})이 무자막 구간"
                      f"({np.mean(off):.3f})과 다르지 않습니다 — 자막이 그려지지 "
                      f"않았거나 오버레이에 가렸을 수 있습니다")
+    else:
+        rep.warn(
+            "caption_visibility",
+            "비교할 무자막 프레임이 없어 자막 가시성 판정이 제한적입니다",
+        )
 
 
 def check_stream_consistency(out: Path, edl: dict, rep: Report) -> None:
-    s = probe(out, "stream=width,height,r_frame_rate,codec_type")["streams"]
+    s = probe(
+        out,
+        "stream=width,height,r_frame_rate,codec_type,codec_name,pix_fmt,"
+        "sample_aspect_ratio,sample_rate,channels",
+    )["streams"]
     v = next((x for x in s if x["codec_type"] == "video"), None)
     a = next((x for x in s if x["codec_type"] == "audio"), None)
     if v:
@@ -337,10 +365,35 @@ def check_stream_consistency(out: Path, edl: dict, rep: Report) -> None:
         if spec.get("width") and int(spec["width"]) != v["width"]:
             rep.fail("output_spec",
                      f"EDL 은 폭 {spec['width']} 를 요구했는데 결과는 {v['width']}")
-        if spec.get("fps") and abs(float(spec["fps"]) - fps) > 0.1:
-            rep.fail("output_spec", f"EDL 은 {spec['fps']}fps 를 요구했는데 결과는 {fps}")
+        if spec.get("height") and int(spec["height"]) != v["height"]:
+            rep.fail("output_spec",
+                     f"EDL 은 높이 {spec['height']} 를 요구했는데 결과는 {v['height']}")
+        if spec.get("fps"):
+            try:
+                expected_fps = float(Fraction(str(spec["fps"])))
+            except (ValueError, ZeroDivisionError):
+                expected_fps = -1.0
+            if abs(expected_fps - fps) > 0.02:
+                rep.fail("output_spec", f"EDL 은 {spec['fps']}fps 를 요구했는데 결과는 {fps}")
+        if v.get("sample_aspect_ratio") not in (None, "1:1"):
+            rep.fail("output_spec", f"픽셀 종횡비가 1:1 이 아닙니다: {v['sample_aspect_ratio']}")
+        if v.get("pix_fmt") != "yuv420p":
+            rep.fail("output_spec", f"배포 픽셀 포맷이 yuv420p 가 아닙니다: {v.get('pix_fmt')}")
+        if v.get("codec_name") != "h264":
+            rep.warn("video_codec", f"배포 영상 코덱이 H.264 가 아닙니다: {v.get('codec_name')}")
     if a is None:
         rep.warn("audio_stream", "출력에 오디오 스트림이 없습니다")
+    else:
+        sample_rate = int(a.get("sample_rate") or 0)
+        channels = int(a.get("channels") or 0)
+        rep.measures["audio_spec"] = f"{sample_rate}Hz/{channels}ch/{a.get('codec_name')}"
+        if sample_rate != SR or channels != 2:
+            rep.fail(
+                "audio_spec",
+                f"배포 오디오는 {SR}Hz/2ch 이어야 하는데 {sample_rate}Hz/{channels}ch 입니다",
+            )
+        if a.get("codec_name") != "aac":
+            rep.warn("audio_codec", f"배포 오디오 코덱이 AAC 가 아닙니다: {a.get('codec_name')}")
 
 
 def check_loudness(out: Path, rep: Report, target: float = -14.0,
@@ -370,6 +423,16 @@ def verify(edl_path: Path, rendered: Path, subtitles: Path | None = None) -> Rep
     edl = json.loads(edl_path.read_text(encoding="utf-8"))
     edit_dir = edl_path.parent
     rep = Report(accepted=set(edl.get("accept") or []))
+
+    preflight = validate_edl(edl, edit_dir, check_files=True, check_transcripts=True)
+    for issue in preflight.issues:
+        if issue.severity == "error":
+            rep.fail(issue.code, issue.message)
+        else:
+            rep.warn(issue.code, issue.message)
+
+    if not isinstance(edl.get("ranges"), list) or not edl.get("ranges"):
+        return rep
 
     boundaries, total = boundaries_of(edl)
     rep.measures["n_segments"] = len(edl["ranges"])

@@ -26,6 +26,21 @@ from pathlib import Path
 
 import requests
 
+try:
+    from transcript_cache import (
+        atomic_write_json,
+        attach_cache_metadata,
+        cache_status,
+        transcription_config,
+    )
+except ImportError:
+    from helpers.transcript_cache import (
+        atomic_write_json,
+        attach_cache_metadata,
+        cache_status,
+        transcription_config,
+    )
+
 
 SCRIBE_URL = "https://api.elevenlabs.io/v1/speech-to-text"
 
@@ -94,6 +109,8 @@ def transcribe_one(
     language: str | None = None,
     num_speakers: int | None = None,
     verbose: bool = True,
+    source_id: str | None = None,
+    refresh: bool = False,
 ) -> Path:
     """Transcribe a single video. Returns path to transcript JSON.
 
@@ -101,12 +118,19 @@ def transcribe_one(
     """
     transcripts_dir = edit_dir / "transcripts"
     transcripts_dir.mkdir(parents=True, exist_ok=True)
-    out_path = transcripts_dir / f"{video.stem}.json"
+    source_id = source_id or video.stem
+    out_path = transcripts_dir / f"{source_id}.json"
+    config = transcription_config(
+        "scribe", model="scribe_v1", language=language, num_speakers=num_speakers)
 
-    if out_path.exists():
+    status = cache_status(out_path, video, config)
+    if not refresh and status.reusable:
         if verbose:
-            print(f"cached: {out_path.name}")
+            print(f"cached: {out_path.name} ({status.state})")
         return out_path
+    if verbose and status.state != "missing":
+        action = "refresh requested" if refresh else status.reason
+        print(f"  invalidating {out_path.name}: {action}")
 
     if verbose:
         print(f"  extracting audio from {video.name}", flush=True)
@@ -120,7 +144,8 @@ def transcribe_one(
             print(f"  uploading {video.stem}.wav ({size_mb:.1f} MB)", flush=True)
         payload = call_scribe(audio, api_key, language, num_speakers)
 
-    out_path.write_text(json.dumps(payload, indent=2))
+    attach_cache_metadata(payload, video, source_id, config)
+    atomic_write_json(out_path, payload)
     dt = time.time() - t0
 
     if verbose:
@@ -153,6 +178,11 @@ def main() -> None:
         default=None,
         help="Optional number of speakers when known. Improves diarization accuracy.",
     )
+    ap.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Replace a cached transcript even when its source metadata matches.",
+    )
     args = ap.parse_args()
 
     video = args.video.resolve()
@@ -168,6 +198,7 @@ def main() -> None:
         api_key=api_key,
         language=args.language,
         num_speakers=args.num_speakers,
+        refresh=args.refresh,
     )
 
 

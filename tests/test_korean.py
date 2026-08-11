@@ -265,7 +265,8 @@ def test_korean_subtitles_burn_in(edit_dir, landscape_clip):
     make_transcript(KOREAN, edit_dir / "transcripts" / "land.json")
     edl = write_edl(edit_dir, {
         "sources": {"land": str(landscape_clip)},
-        "ranges": [{"source": "land", "start": 0.0, "end": 4.0}],
+        # Last word ends at 3.3s; retain the maximum allowed 200ms cut padding.
+        "ranges": [{"source": "land", "start": 0.0, "end": 3.5}],
         "grade": "none",
     })
     out = edit_dir / "final.mp4"
@@ -273,7 +274,7 @@ def test_korean_subtitles_burn_in(edit_dir, landscape_clip):
     proc = run_render(edl, out, "--draft", "--no-loudnorm", "--build-subtitles")
     assert proc.returncode == 0, proc.stderr
     assert "script: cjk" in proc.stdout, proc.stdout
-    assert out.exists() and probe_duration(out) == pytest.approx(4.0, abs=0.25)
+    assert out.exists() and probe_duration(out) == pytest.approx(3.5, abs=0.25)
 
 
 @pytest.mark.e2e

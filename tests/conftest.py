@@ -20,8 +20,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HELPERS = REPO_ROOT / "helpers"
 
-# helpers/ is a directory of scripts, not a package — render.py does a bare
-# `from grade import ...`, which only resolves with helpers/ on sys.path.
+# Keep direct script imports working in tests exactly as agent invocations do.
 if str(HELPERS) not in sys.path:
     sys.path.insert(0, str(HELPERS))
 
@@ -35,7 +34,7 @@ def make_clip(
     width: int = 320,
     height: int = 180,
     duration: float = 4.0,
-    fps: int = 30,
+    fps: int | str = 30,
     freq: int = 440,
     hdr: bool = False,
     silent: bool = False,

@@ -1,14 +1,19 @@
 [project]
 name = "video-use"
-version = "0.1.0"
-description = "Conversation-driven video editor skill for Claude Code"
-license = { file = "LICENSE" }
+version = "0.2.0"
+description = "Agent-driven video editing with word-level ASR, deterministic ffmpeg rendering, and machine verification"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
     "requests",
     "pillow",
     "numpy",
 ]
+
+[project.scripts]
+video-use = "helpers.video_use:main"
 
 [project.optional-dependencies]
 animations = ["manim"]
@@ -26,8 +31,8 @@ markers = [
 ]
 
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = []
+packages = ["helpers"]

@@ -33,7 +33,7 @@ And one thing must be true about the current agent:
 ### 1. Clone to a stable path
 
 ```bash
-test -d ~/Developer/video-use || git clone https://github.com/browser-use/video-use ~/Developer/video-use
+test -d ~/Developer/video-use || git clone https://github.com/newunivers-company/nu-video-use ~/Developer/video-use
 cd ~/Developer/video-use
 ```
 
@@ -46,7 +46,7 @@ If the repo is already there, `git pull --ff-only` and continue.
 command -v uv >/dev/null && uv sync || pip install -e .
 ```
 
-`pyproject.toml` lists `requests`, `pillow`, `numpy` — deliberately small, so a cold install is seconds rather than minutes. No console scripts; helpers are invoked directly as `python helpers/<name>.py`. `uv sync --extra dev` additionally installs `pytest` for the regression suite in `tests/`.
+`pyproject.toml` lists `requests`, `pillow`, `numpy` — deliberately small, so a cold install is seconds rather than minutes. It installs the `video-use` command; direct `python helpers/<name>.py` invocation remains supported. `uv sync --extra dev` additionally installs `pytest` for the regression suite in `tests/`.
 
 ### 3. Install ffmpeg (+ optional yt-dlp)
 
@@ -130,7 +130,8 @@ Scribe (ElevenLabs) does all transcription. Without a key, nothing transcribes.
 Run one real thing. Prefer the lightest verification that still proves the pipeline is wired up:
 
 ```bash
-python ~/Developer/video-use/helpers/timeline_view.py --help >/dev/null && echo "helpers OK"
+video-use doctor
+video-use timeline --help >/dev/null && echo "helpers OK"
 ffprobe -version | head -1
 ```
 

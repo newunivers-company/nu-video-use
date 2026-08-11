@@ -37,6 +37,11 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+try:
+    from transcript_cache import source_id_from_manifest
+except ImportError:
+    from helpers.transcript_cache import source_id_from_manifest
+
 
 # -------- Frame extraction ---------------------------------------------------
 
@@ -673,7 +678,9 @@ def main() -> None:
     # Auto-resolve transcript if not given
     transcript = args.transcript
     if transcript is None:
-        auto = video.parent / "edit" / "transcripts" / f"{video.stem}.json"
+        auto_edit = video.parent / "edit"
+        source_id = source_id_from_manifest(video, auto_edit) or video.stem
+        auto = auto_edit / "transcripts" / f"{source_id}.json"
         if auto.exists():
             transcript = auto
 

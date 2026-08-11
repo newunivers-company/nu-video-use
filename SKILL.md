@@ -45,6 +45,7 @@ The skill lives in `video-use/`. User footage lives wherever they put it. All se
     ├── project.md               ← memory; appended every session
     ├── takes_packed.md          ← phrase-level transcripts, the LLM's primary reading view
     ├── edl.json                 ← cut decisions
+    ├── sources.json             ← stable source IDs, paths, and fingerprints
     ├── transcripts/<name>.json  ← cached raw Scribe JSON
     ├── animations/slot_<id>/    ← per-animation source + render + reasoning
     ├── clips_graded/            ← per-segment extracts with grade + fades
@@ -79,17 +80,22 @@ Helpers (`helpers/transcribe.py`, `helpers/render.py`, etc.) live alongside this
 - **`timeline_view.py --edl <edl.json> [--rendered final.mp4]`** — project view: every cut boundary in one image, the last frame before each cut beside the first frame after it, plus a proportional segment bar. With `--rendered` the frames come from the finished file at output-timeline positions — **this is the self-eval view** (step 7), and one call replaces a per-boundary loop.
 - **`render.py <edl.json> -o <out>`** — per-segment extract → concat → overlays (PTS-shifted) → subtitles LAST → loudness normalization. Quality ladder: default is final (1080p, `fast`, CRF 20), `--preview` is 1080p `medium` CRF 22 (evaluable for QC), `--draft` is 720p `ultrafast` CRF 28 (cut-point verification only — too degraded to judge grade or subtitle legibility). `--build-subtitles` generates master.srt inline. `--no-subtitles` skips them. `--no-loudnorm` skips the -14 LUFS normalization, which is **on by default**.
 - **`verify.py <edl.json> --rendered <out.mp4>`** — machine self-eval. Exits non-zero on failure. Checks duration, A/V drift, black frames at cuts, audio pops, caption visibility, delivery spec, loudness. Run this **before** looking at anything.
+- **`validate_edl.py <edl.json>`** — render preflight. Checks schema, source ranges, word-level timestamps, cuts inside words, 30–200ms padding, overlay timing, paths, and output location. `render.py` invokes it automatically.
 - **`grade.py <in> -o <out>`** — ffmpeg filter chain grade. **Auto-analysis is the default mode**; `--preset <name>` for a fixed look, `--filter '<raw>'` for custom, `--analyze <clip>` to see what auto would do without writing a file, `--list-presets` to dump them all.
+
+An installed checkout also exposes these helpers through `video-use <command>`.
+Run `video-use doctor` after setup to verify the required toolchain without
+calling a paid API or loading a model.
 
 For animations, create `<edit>/animations/slot_<id>/` with `Bash` and spawn a sub-agent via the `Agent` tool.
 
 ## The process
 
-1. **Inventory.** `ffprobe` every source. `transcribe_batch.py` on the directory. `pack_transcripts.py` to produce `takes_packed.md`. Sample one or two `timeline_view`s for a visual first impression.
+1. **Inventory.** `ffprobe` every source. `transcribe_batch.py` on the directory; it writes collision-safe IDs to `sources.json`. `pack_transcripts.py` produces `takes_packed.md`. Sample one or two `timeline_view`s for a visual first impression.
 2. **Pre-scan for problems.** One pass over `takes_packed.md` to note verbal slips, obvious mis-speaks, or phrasings to avoid. Plain list, feed into the editor brief.
 3. **Converse.** Describe what you see in plain English. Ask questions *shaped by the material*. Collect: content type, target length/aspect, aesthetic/brand direction, pacing feel, must-preserve moments, must-cut moments, animation and grade preferences, subtitle needs. Do not use a fixed checklist — the right questions are different every time.
 4. **Propose strategy.** 4–8 sentences: shape, take choices, cut direction, animation plan, grade direction, subtitle style, length estimate. **Wait for confirmation.**
-5. **Execute.** Produce `edl.json` via the editor sub-agent brief. Drill into `timeline_view` at ambiguous moments. Build animations in parallel sub-agents. Apply grade per-segment. Compose via `render.py`.
+5. **Execute.** Produce `edl.json` via the editor sub-agent brief. Run `validate_edl.py` and resolve every error before rendering. Drill into `timeline_view` at ambiguous moments. Build animations in parallel sub-agents. Apply grade per-segment. Compose via `render.py`.
 6. **Preview.** `render.py --preview`.
 7. **Self-eval (before showing the user).** Two passes, machine first.
 
@@ -361,14 +367,23 @@ Sources with no audio track (B-roll, screen captures, exported animations) get a
   "output": {"width": 1920, "height": 1080, "fps": 30},
   "subtitle_style": {"max_chars": 20},
   "overlays": [
-    {"file": "edit/animations/slot_1/render.mp4", "start_in_output": 0.0, "duration": 5.0}
+    {"file": "animations/slot_1/render.mp4", "start_in_output": 0.0, "duration": 5.0}
   ],
-  "subtitles": "edit/master.srt",
+  "subtitles": "master.srt",
   "total_duration_s": 87.4
 }
 ```
 
 `grade` is `"auto"` (default, per-segment analysis), a preset name, or a raw ffmpeg filter. `output` is optional — omit it to inherit the first source's orientation and frame rate. `subtitle_style` is optional — omit it to let the script of the transcript pick the font, chunking and case. `overlays` are rendered animation clips. `subtitles` is optional and applied LAST.
+
+All relative paths are resolved from the directory containing `edl.json`. Since
+the normal EDL lives at `<videos_dir>/edit/edl.json`, use `animations/...` and
+`master.srt` rather than prefixing those paths with another `edit/`.
+
+`validate_edl.py` refuses structural errors. A deliberately long reaction or
+ambience tail may acknowledge only the padding finding with
+`"accept": ["cut_padding"]`; source overruns, cuts inside words, and outputs
+outside `edit/` can never be accepted away.
 
 ## Memory — `project.md`
 

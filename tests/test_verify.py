@@ -167,11 +167,9 @@ def test_detects_range_past_end_of_source(edit_dir, landscape_clip):
     proc = subprocess.run(
         [sys.executable, str(RENDER), str(edl), "-o", str(out),
          "--draft", "--no-loudnorm"], capture_output=True, text=True)
-    assert proc.returncode == 0, "ffmpeg 는 이 상황에서 에러를 내지 않는다"
-
-    rep = verify.verify(edl, out)
-    assert any(f.check == "range_overruns_source" for f in rep.findings), \
-        f"소스 초과 요청을 놓쳤습니다: {[f.check for f in rep.findings]}"
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert "range_overruns_source" in proc.stdout
+    assert not out.exists(), "invalid EDL must fail before ffmpeg writes an output"
 
 
 def test_range_exactly_at_source_end_is_fine(edit_dir, landscape_clip):
@@ -194,6 +192,18 @@ def test_detects_output_spec_violation(edit_dir, landscape_clip):
 
     rep = verify.verify(edl, out)
     assert any(f.check == "output_spec" for f in rep.findings)
+
+
+def test_detects_height_only_violation(edit_dir, landscape_clip):
+    edl, out = _render(edit_dir, landscape_clip, [(0.0, 1.5)])
+    data = json.loads(edl.read_text(encoding="utf-8"))
+    data["output"] = {"width": 1280, "height": 800, "fps": 30}
+    edl.write_text(json.dumps(data), encoding="utf-8")
+
+    rep = verify.verify(edl, out)
+    assert any(
+        f.check == "output_spec" and "높이" in f.message for f in rep.findings
+    )
 
 
 # -------- 리포트 형태 ---------------------------------------------------------

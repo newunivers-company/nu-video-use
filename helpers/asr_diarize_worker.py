@@ -197,6 +197,7 @@ def _label_one(job, encoder, torch, AgglomerativeClustering, args, job_i, n_jobs
 
     payload["_diarization"] = {
         "method": "speechbrain-ecapa + agglomerative",
+        "requested_num_speakers": args.num_speakers,
         "n_speakers": n_spk,
         "n_phrases": len(phrases),
         "threshold": args.threshold,

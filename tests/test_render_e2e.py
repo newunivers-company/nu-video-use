@@ -242,6 +242,26 @@ def test_output_fps_follows_the_source(edit_dir, landscape_clip):
     assert float(num) / float(den or 1) == pytest.approx(30.0, abs=0.1)
 
 
+def test_fractional_ntsc_fps_survives_render(edit_dir, tmp_path):
+    from conftest import make_clip
+
+    ntsc = make_clip(
+        tmp_path / "ntsc.mp4", width=320, height=180, duration=2.0,
+        fps="30000/1001",
+    )
+    edl = write_edl(edit_dir, {
+        "sources": {"N": str(ntsc)},
+        "ranges": [{"source": "N", "start": 0.0, "end": 1.5}],
+        "grade": "none",
+    })
+    out = edit_dir / "ntsc-final.mp4"
+    proc = run_render(edl, out, "--draft", "--no-loudnorm")
+    assert proc.returncode == 0, proc.stderr
+
+    rate = probe(out, "stream=r_frame_rate")
+    assert rate == "30000/1001"
+
+
 def test_edl_output_block_drives_the_render(edit_dir, landscape_clip):
     edl = write_edl(edit_dir, {
         "sources": {"A": str(landscape_clip)},

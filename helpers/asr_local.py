@@ -32,6 +32,25 @@ import tempfile
 import time
 from pathlib import Path
 
+try:
+    from transcript_cache import (
+        atomic_write_json,
+        attach_cache_metadata,
+        cache_status,
+        read_transcript,
+        source_fingerprint,
+        transcription_config,
+    )
+except ImportError:
+    from helpers.transcript_cache import (
+        atomic_write_json,
+        attach_cache_metadata,
+        cache_status,
+        read_transcript,
+        source_fingerprint,
+        transcription_config,
+    )
+
 
 # -------- CUDA runtime discovery --------------------------------------------
 #
@@ -362,6 +381,7 @@ def separate_many(
     sources: list[Path],
     cache_dir: Path,
     worker_python: str | None = None,
+    cache_names: dict[Path, str] | None = None,
 ) -> dict[Path, Path]:
     """Produce a vocals-only stem per source, cached. Returns {source: stem}.
 
@@ -376,7 +396,11 @@ def separate_many(
     python = resolve_worker_python("qwen3", worker_python)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    mapping = {src: cache_dir / f"{src.stem}.vocals.wav" for src in sources}
+    mapping = {}
+    for src in sources:
+        source_id = (cache_names or {}).get(src, src.stem)
+        fingerprint = source_fingerprint(src)["sample_sha256"][:12]
+        mapping[src] = cache_dir / f"{source_id}.{fingerprint}.vocals.wav"
     jobs = [{"audio": str(s), "out": str(o)} for s, o in mapping.items()]
     todo = [j for j in jobs if not Path(j["out"]).exists()]
     if todo:
@@ -401,6 +425,8 @@ def transcribe_many(
     compute_type: str = "float16",
     worker_python: str | None = None,
     stems: dict[Path, Path] | None = None,
+    source_ids: list[str] | None = None,
+    cache_config: dict | None = None,
 ) -> list[Path]:
     """Transcribe a whole directory in ONE worker process per engine.
 
@@ -421,14 +447,18 @@ def transcribe_many(
     with tempfile.TemporaryDirectory() as td:
         wav_dir = Path(td)
         jobs = []
-        for src, out in zip(sources, out_paths):
+        result_paths: list[Path] = []
+        ids = source_ids or [src.stem for src in sources]
+        for index, (src, out, source_id) in enumerate(zip(sources, out_paths, ids)):
             # A vocals stem, when we have one, replaces the mix for analysis.
             if stems and src in stems:
                 wav = stems[src]
             else:
-                wav = wav_dir / f"{src.stem}.wav"
+                wav = wav_dir / f"audio_{index:04d}_{source_id}.wav"
                 extract_audio(src, wav)
-            jobs.append({"audio": str(wav), "out": str(out), "language": language})
+            result = wav_dir / f"result_{index:04d}.json"
+            result_paths.append(result)
+            jobs.append({"audio": str(wav), "out": str(result), "language": language})
 
         manifest = wav_dir / "manifest.json"
         manifest.write_text(json.dumps(jobs, ensure_ascii=False), encoding="utf-8")
@@ -441,6 +471,15 @@ def transcribe_many(
         if proc.returncode != 0:
             raise RuntimeError(
                 f"{engine} worker failed (exit {proc.returncode}):\n{proc.stderr[-2000:]}")
+
+        config = cache_config or transcription_config(
+            engine, model=model_name, language=language)
+        for src, out, source_id, result in zip(sources, out_paths, ids, result_paths):
+            if not result.exists():
+                continue
+            payload = read_transcript(result)
+            attach_cache_metadata(payload, src, source_id, config)
+            atomic_write_json(out, payload)
 
     written = [p for p in out_paths if p.exists()]
     if len(written) != len(out_paths):
@@ -532,9 +571,11 @@ def _postprocess_many(
             if stems and src in stems:
                 wav = stems[src]
             else:
-                wav = Path(td) / f"{src.stem}.wav"
+                wav = Path(td) / f"{tr.stem}.wav"
                 extract_audio(src, wav)
-            jobs.append({"audio": str(wav), "transcript": str(tr), "out": str(tr)})
+            result = Path(td) / f"{tr.stem}.{worker_name}.json"
+            jobs.append({"audio": str(wav), "transcript": str(tr), "out": str(result),
+                         "final_out": str(tr)})
         if not jobs:
             return 0
 
@@ -546,7 +587,14 @@ def _postprocess_many(
             tail = proc.stderr.strip().splitlines()[-1][:200] if proc.stderr else "?"
             print(f"  {label} failed: {tail}")
             return 0
-    return len(jobs)
+        written = 0
+        for job in jobs:
+            result = Path(job["out"])
+            if not result.exists():
+                continue
+            atomic_write_json(Path(job["final_out"]), read_transcript(result))
+            written += 1
+    return written
 
 
 ENGINES = {
@@ -573,10 +621,20 @@ def transcribe_local(
         extract_audio(source, wav)
         payload, stats = ENGINES[engine](wav, **kwargs)
 
+    payload["_engine"] = stats
+
     if out_path is not None:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
-                            encoding="utf-8")
+        model_name = kwargs.get("model_name")
+        if model_name is None and engine in OUT_OF_PROCESS:
+            model_name = OUT_OF_PROCESS[engine]["default_model"]
+        config = transcription_config(
+            engine,
+            model=model_name,
+            language=kwargs.get("language"),
+            separate=False,
+        )
+        attach_cache_metadata(payload, source, source.stem, config)
+        atomic_write_json(out_path, payload)
     return payload, stats
 
 
@@ -602,6 +660,7 @@ def main() -> None:
     ap.add_argument("--compute-type", default="float16")
     ap.add_argument("--beam-size", type=int, default=5)
     ap.add_argument("--no-vad", action="store_true", help="Disable the VAD pre-filter")
+    ap.add_argument("--refresh", action="store_true", help="Replace a matching cached transcript")
     args = ap.parse_args()
 
     src = args.source.resolve()
@@ -616,6 +675,18 @@ def main() -> None:
     )
     if args.model:
         kwargs["model_name"] = args.model
+    selected_engine = select_engine(args.language) if args.engine == "auto" else args.engine
+    selected_model = args.model
+    if selected_model is None and selected_engine in OUT_OF_PROCESS:
+        selected_model = OUT_OF_PROCESS[selected_engine]["default_model"]
+    config = transcription_config(
+        selected_engine, model=selected_model, language=args.language, separate=False)
+    status = cache_status(out, src, config)
+    if not args.refresh and status.reusable:
+        print(f"cached: {out} ({status.state})")
+        return
+    if status.state != "missing":
+        print(f"invalidating {out.name}: {'refresh requested' if args.refresh else status.reason}")
     payload, stats = transcribe_local(src, out, engine=args.engine, **kwargs)
     print(json.dumps(stats, ensure_ascii=False, indent=2))
     print(f"saved: {out}  ({len(payload['words'])} entries)")

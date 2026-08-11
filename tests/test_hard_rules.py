@@ -129,6 +129,12 @@ def test_rule2_concat_list_covers_every_segment(monkeypatch, recorder, tmp_path)
         assert s.name in listing, f"{s.name} missing from the concat list"
 
 
+def test_rule2_concat_path_escapes_apostrophes(tmp_path):
+    path = tmp_path / "editor's cut" / "seg.mkv"
+    quoted = render._ffconcat_quote(path)
+    assert quoted.endswith("editor'\\''s cut/seg.mkv")
+
+
 # -------- Rule 3: 30ms audio fades at every segment boundary ----------------
 
 

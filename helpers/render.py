@@ -27,6 +27,7 @@ import math
 import re
 import subprocess
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 try:
@@ -37,6 +38,11 @@ except Exception:
 
     def auto_grade_for_clip(video, start=0.0, duration=None, verbose=False):  # type: ignore
         return "eq=contrast=1.03:saturation=0.98", {}
+
+try:
+    from validate_edl import EdlValidationError, require_valid_edl
+except ImportError:  # imported as helpers.render by the installed CLI
+    from helpers.validate_edl import EdlValidationError, require_valid_edl
 
 
 # -------- Subtitle style (bold-overlay, proven at 1920×1080 and 1080×1920) --
@@ -153,8 +159,16 @@ def is_portrait_source(video: Path) -> bool:
     return bool(dims and dims[1] > dims[0])
 
 
-def probe_fps(video: Path) -> float | None:
-    """Return the video stream's average frame rate, or None if unreadable."""
+def parse_fps(value: str | int | float | Fraction) -> Fraction:
+    """Parse a decimal or rational frame rate without losing NTSC rates."""
+    fps = value if isinstance(value, Fraction) else Fraction(str(value))
+    if not 0 < fps <= 480:
+        raise ValueError(f"invalid frame rate: {value!r}")
+    return fps
+
+
+def probe_fps(video: Path) -> Fraction | None:
+    """Return the exact video stream frame rate, or None if unreadable."""
     try:
         out = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -162,9 +176,7 @@ def probe_fps(video: Path) -> float | None:
              "-of", "default=noprint_wrappers=1:nokey=1", str(video)],
             capture_output=True, text=True, check=True,
         ).stdout.strip()
-        num, _, den = out.partition("/")
-        fps = float(num) / float(den or 1)
-        return fps if 0 < fps <= 480 else None
+        return parse_fps(out)
     except Exception:
         return None
 
@@ -195,7 +207,7 @@ def has_audio_stream(video: Path) -> bool:
 # into a landscape edit, or one 30fps screen recording among 24fps camera
 # takes, silently corrupts the render unless the canvas is pinned up front.
 
-DEFAULT_FPS = 24
+DEFAULT_FPS = Fraction(24, 1)
 DRAFT_LONG_EDGE = 1280
 
 
@@ -213,7 +225,9 @@ def scale_canvas_for_draft(width: int, height: int) -> tuple[int, int]:
     return _even(round(width * factor)), _even(round(height * factor))
 
 
-def resolve_output_spec(edl: dict, edit_dir: Path, draft: bool = False) -> tuple[int, int, int]:
+def resolve_output_spec(
+    edl: dict, edit_dir: Path, draft: bool = False
+) -> tuple[int, int, Fraction]:
     """Decide the (width, height, fps) every segment gets encoded to.
 
     The EDL's optional `output` block wins. Otherwise the canvas is derived
@@ -225,7 +239,7 @@ def resolve_output_spec(edl: dict, edit_dir: Path, draft: bool = False) -> tuple
     ranges = edl.get("ranges") or []
 
     width = height = None
-    fps: float | None = None
+    fps: Fraction | None = None
     if ranges:
         first = resolve_path(edl["sources"][ranges[0]["source"]], edit_dir)
         dims = probe_dimensions(first)
@@ -235,12 +249,12 @@ def resolve_output_spec(edl: dict, edit_dir: Path, draft: bool = False) -> tuple
 
     width = int(spec.get("width") or width or 1920)
     height = int(spec.get("height") or height or 1080)
-    out_fps = int(round(float(spec.get("fps") or fps or DEFAULT_FPS)))
+    out_fps = parse_fps(spec.get("fps") or fps or DEFAULT_FPS)
 
     if draft:
         width, height = scale_canvas_for_draft(width, height)
 
-    return _even(width), _even(height), max(1, out_fps)
+    return _even(width), _even(height), out_fps
 
 
 def build_scale_filter(width: int, height: int) -> str:
@@ -270,7 +284,7 @@ def extract_segment(
     preview: bool = False,
     draft: bool = False,
     canvas: tuple[int, int] | None = None,
-    fps: int | None = None,
+    fps: str | int | float | Fraction | None = None,
 ) -> None:
     """Extract a cut range as its own MP4 with grade + 30ms audio fades baked in.
 
@@ -295,7 +309,7 @@ def extract_segment(
             width, height = scale_canvas_for_draft(width, height)
     else:
         width, height = canvas
-    out_fps = fps or DEFAULT_FPS
+    out_fps = parse_fps(fps or DEFAULT_FPS)
 
     vf_parts: list[str] = []
     if is_hdr_source(source):
@@ -336,7 +350,7 @@ def extract_segment(
         # audio run 26.67ms long PER SEGMENT and the error accumulates into
         # visible lip-sync failure. PCM has no priming, so segment durations
         # stay sample-exact and concat lands at 0.0ms drift.
-        "-c:a", "pcm_s16le", "-ar", "48000",
+        "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
         str(out_path),
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -416,6 +430,11 @@ def extract_all_segments(
 # -------- Lossless concat ----------------------------------------------------
 
 
+def _ffconcat_quote(path: Path) -> str:
+    """Quote one absolute path for ffconcat's single-quoted file syntax."""
+    return str(path.resolve()).replace("'", r"'\''")
+
+
 def concat_segments(segment_paths: list[Path], out_path: Path, edit_dir: Path) -> None:
     """Concat the segments: video stream-copied, audio re-encoded once.
 
@@ -438,14 +457,20 @@ def concat_segments(segment_paths: list[Path], out_path: Path, edit_dir: Path) -
     """
     out_path.parent.mkdir(parents=True, exist_ok=True)
     concat_list = edit_dir / "_concat.txt"
-    concat_list.write_text("".join(f"file '{p.resolve()}'\n" for p in segment_paths))
+    # ffconcat uses shell-like single quoting. A footage directory containing an
+    # apostrophe otherwise turns into a syntactically valid list that points at
+    # the wrong file.
+    concat_list.write_text(
+        "".join(f"file '{_ffconcat_quote(path)}'\n" for path in segment_paths),
+        encoding="utf-8",
+    )
 
     cmd = [
         "ffmpeg", "-y",
         "-f", "concat", "-safe", "0",
         "-i", str(concat_list),
         "-c:v", "copy",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart",
         str(out_path),
     ]
@@ -861,7 +886,7 @@ def apply_loudnorm_two_pass(
             "-i", str(input_path),
             "-c:v", "copy",
             "-af", filter_str,
-            "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
             "-movflags", "+faststart",
             str(output_path),
         ]
@@ -893,7 +918,7 @@ def apply_loudnorm_two_pass(
         "-i", str(input_path),
         "-c:v", "copy",
         "-af", filter_str,
-        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart",
         str(output_path),
     ]
@@ -1046,9 +1071,22 @@ def main() -> None:
     if not edl_path.exists():
         sys.exit(f"edl not found: {edl_path}")
 
-    edl = json.loads(edl_path.read_text())
+    try:
+        edl = json.loads(edl_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        sys.exit(f"invalid EDL JSON: {exc}")
     edit_dir = edl_path.parent
     out_path = args.output.resolve()
+
+    try:
+        require_valid_edl(
+            edl,
+            edit_dir,
+            output_path=out_path,
+            check_subtitles=not (args.no_subtitles or args.build_subtitles),
+        )
+    except EdlValidationError:
+        sys.exit(2)
 
     # 1. Extract per-segment (auto-grade per range if EDL grade is "auto")
     segment_paths = extract_all_segments(

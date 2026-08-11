@@ -45,6 +45,12 @@ def test_fps_follows_the_source_by_default(edit_dir, landscape_clip):
     assert fps == 30
 
 
+def test_fractional_ntsc_fps_is_not_rounded():
+    fps = render.parse_fps("30000/1001")
+    assert str(fps) == "30000/1001"
+    assert float(fps) == pytest.approx(29.97002997)
+
+
 def test_edl_output_block_overrides_everything(edit_dir, landscape_clip):
     edl = {
         "sources": {"A": str(landscape_clip)},
@@ -199,3 +205,4 @@ def test_source_with_audio_maps_its_own_track(recorder, tmp_path, landscape_clip
     cmd = recorder.find("libx264")
     assert "anullsrc" not in " ".join(cmd)
     assert "0:a:0" in cmd
+    assert recorder.arg_after(cmd, "-ac") == "2"
