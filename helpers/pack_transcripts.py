@@ -21,6 +21,32 @@ import sys
 from pathlib import Path
 
 
+# Scripts that do not separate words with spaces. Their ASR "words" are single
+# characters, so joining them with " " turns 老公我来看你了 into 老 公 我 来 看 你 了 —
+# still parseable, but the LLM reads this file to choose cuts and the spacing
+# noise costs both tokens and legibility. Hangul is deliberately absent: Korean
+# orthography does use spaces.
+UNSPACED_RANGES = (
+    (0x3040, 0x30FF),   # Hiragana + Katakana
+    (0x3400, 0x4DBF),   # CJK Unified Ideographs Extension A
+    (0x4E00, 0x9FFF),   # CJK Unified Ideographs
+    (0xF900, 0xFAFF),   # CJK Compatibility Ideographs
+)
+
+
+def _is_unspaced_char(ch: str) -> bool:
+    cp = ord(ch)
+    return any(lo <= cp <= hi for lo, hi in UNSPACED_RANGES)
+
+
+def join_tokens(parts: list[str]) -> str:
+    """Join ASR tokens, omitting the separator for scripts that have none."""
+    letters = [c for p in parts for c in p if c.isalpha() or _is_unspaced_char(c)]
+    if letters and sum(1 for c in letters if _is_unspaced_char(c)) / len(letters) >= 0.7:
+        return "".join(parts)
+    return " ".join(parts)
+
+
 def format_time(seconds: float) -> str:
     """Format a time in seconds as "NNN.NN" with fixed 6-char width for alignment."""
     return f"{seconds:06.2f}"
@@ -70,7 +96,7 @@ def group_into_phrases(
             current_start = None
             current_speaker = None
             return
-        text = " ".join(text_parts)
+        text = join_tokens(text_parts)
         text = text.replace(" ,", ",").replace(" .", ".").replace(" ?", "?").replace(" !", "!")
         end_time = current_words[-1].get("end", current_words[-1].get("start", current_start or 0.0))
         phrases.append({

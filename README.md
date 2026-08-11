@@ -2,13 +2,18 @@
   <img src="static/video-use-banner.png" alt="video-use" width="100%">
 </p>
 
-# video-use
+# NU video-use
 
-Introducing **video-use** — edit videos with Claude Code. 100% open source.
+**NU video-use** is the NewUnivers hardened fork of Browser Use's open-source
+conversation-driven video editor. Drop footage in a folder, work with any
+shell-capable agent, and get a validated `final.mp4` back.
 
-Drop raw footage in a folder, chat with Claude Code, get `final.mp4` back. Works for any content — talking heads, montages, tutorials, travel, interviews — without presets or menus.
+It supports talking heads, montages, tutorials, travel, interviews, and
+multilingual short-form material without a preset-driven UI. This fork adds
+offline language-routed ASR, Korean/CJK handling, source-aware caches, EDL
+preflight, machine render verification, and a regression-tested ffmpeg path.
 
-Try video-use in [Browser Use Cloud](https://cloud.browser-use.com/v4?utm_campaign=video-use-use-in-cloud&utm_source=github).
+The original project is [browser-use/video-use](https://github.com/browser-use/video-use).
 
 ## What it does
 
@@ -25,7 +30,7 @@ Try video-use in [Browser Use Cloud](https://cloud.browser-use.com/v4?utm_campai
 Paste into Claude Code, Codex, Hermes, Openclaw, or any agent with shell access:
 
 ```text
-Set up https://github.com/browser-use/video-use for me.
+Set up https://github.com/newunivers-company/nu-video-use for me.
 
 Read install.md first to install this repo, wire up ffmpeg, register the skill with whichever agent you're running under, and set up the ElevenLabs API key — ask me to paste it when you need it. Then read SKILL.md for daily usage, and always read helpers/ because that's where the editing scripts live. After install, don't transcribe anything on your own — just tell me it's ready and wait for me to drop footage into a folder.
 ```
@@ -53,7 +58,7 @@ If you'd rather do it by hand:
 
 ```bash
 # 1. Clone and symlink into your agent's skills directory
-git clone https://github.com/browser-use/video-use ~/Developer/video-use
+git clone https://github.com/newunivers-company/nu-video-use ~/Developer/video-use
 ln -sfn ~/Developer/video-use ~/.claude/skills/video-use        # Claude Code
 # ln -sfn ~/Developer/video-use ~/.codex/skills/video-use       # Codex
 
@@ -68,6 +73,41 @@ cp .env.example .env
 $EDITOR .env                    # ELEVENLABS_API_KEY=...
 ```
 
+Wheel installs can instead keep the key in `~/.config/video-use/.env`, or set
+`VIDEO_USE_ENV_FILE=/secure/path/video-use.env`. An exported
+`ELEVENLABS_API_KEY` always takes precedence.
+
+Installation also provides a single command-line front door:
+
+```bash
+video-use doctor
+video-use ingest 'https://example.com/video' --output-dir /path/to/videos/edit/downloads
+video-use transcribe /path/to/videos --language ko
+video-use pack --edit-dir /path/to/videos/edit
+video-use validate /path/to/videos/edit/edl.json
+video-use render /path/to/videos/edit/edl.json -o /path/to/videos/edit/final.mp4
+video-use verify /path/to/videos/edit/edl.json --rendered /path/to/videos/edit/final.mp4
+```
+
+The original `python helpers/<name>.py` commands remain supported for agents.
+
+`video-use ingest` wraps `yt-dlp` with bounded playlists, a 1080p/2 GB default,
+optional time-section downloads, private-network URL blocking, duplicate
+archives, and an atomic `ingest-manifest.json` containing source and license
+metadata. Use `--audio-only` for M4A extraction and `--help` for the complete
+safe subset.
+
+## Tests
+
+```bash
+uv sync --extra dev
+uv run pytest                  # everything, about 70s on the reference machine
+uv run pytest -m "not e2e"    # unit only, about 5s
+uv run pytest -m e2e          # real ffmpeg renders, about 65s
+```
+
+Clips are synthesized with ffmpeg's `lavfi` sources and transcripts are hand-built in Scribe's schema, so the suite never calls the ElevenLabs API or spends a credit. It covers the Hard Rules that fail silently — subtitle ordering, lossless concat, 30ms fades, overlay PTS shift, output-timeline SRT offsets and word-safe EDL ranges — plus transcript cache invalidation, fractional FPS, delivery streams, the output canvas, auto-grade bounds, and HDR tone mapping.
+
 ## How it works
 
 The LLM never watches the video. It **reads** it — through two layers that together give it everything it needs to cut with word-boundary precision.
@@ -76,7 +116,10 @@ The LLM never watches the video. It **reads** it — through two layers that tog
   <img src="static/timeline-view.svg" alt="timeline_view composite — filmstrip + speaker track + waveform + word labels + silence-gap cut candidates" width="100%">
 </p>
 
-**Layer 1 — Audio transcript (always loaded).** One ElevenLabs Scribe call per source gives word-level timestamps, speaker diarization, and audio events (`(laughter)`, `(applause)`, `(sigh)`). All takes pack into a single ~12KB `takes_packed.md` — the LLM's primary reading view.
+**Layer 1 — Audio transcript (always loaded).** Hosted Scribe or a local
+WhisperX/Qwen3 route gives word-level timestamps. Optional local passes add
+speaker labels and audio events (`(laughter)`, `(applause)`, `(sigh)`). All
+takes pack into one `takes_packed.md` — the LLM's primary reading view.
 
 ```
 ## C0103  (duration: 43.0s, 8 phrases)
@@ -94,9 +137,9 @@ Same idea as browser-use giving an LLM a structured DOM instead of a screenshot 
 ## Pipeline
 
 ```
-Transcribe ──> Pack ──> LLM Reasons ──> EDL ──> Render ──> Self-Eval
-                                                              │
-                                                              └─ issue? fix + re-render (max 3)
+Transcribe ──> Pack ──> LLM Reasons ──> EDL ──> Preflight ──> Render ──> Self-Eval
+                                                                           │
+                                                                           └─ fix + retry (max 3)
 ```
 
 The self-eval loop runs `timeline_view` on the _rendered output_ at every cut boundary — catches visual jumps, audio pops, hidden subtitles. You see the preview only after it passes.

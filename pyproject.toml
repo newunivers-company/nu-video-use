@@ -1,23 +1,38 @@
 [project]
 name = "video-use"
-version = "0.1.0"
-description = "Conversation-driven video editor skill for Claude Code"
-license = { file = "LICENSE" }
+version = "0.2.0"
+description = "Agent-driven video editing with word-level ASR, deterministic ffmpeg rendering, and machine verification"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
     "requests",
-    "librosa",
-    "matplotlib",
     "pillow",
     "numpy",
 ]
 
+[project.scripts]
+video-use = "helpers.video_use:main"
+
 [project.optional-dependencies]
 animations = ["manim"]
+dev = ["pytest>=8.0"]
+# helpers/asr_local.py only. Deliberately NOT a base dependency: it pulls a
+# CUDA runtime and model weights, which most sessions never need because they
+# use the hosted Scribe path. Install with `uv sync --extra asr`, or run the
+# comparison environments in ~/asr-lab/ instead.
+asr = ["faster-whisper>=1.2", "nvidia-cublas-cu12", "nvidia-cudnn-cu12"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "e2e: end-to-end render through real ffmpeg (slow; deselect with -m 'not e2e')",
+]
 
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = []
+packages = ["helpers"]

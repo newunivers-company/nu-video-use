@@ -1,0 +1,48 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install test dependencies
+        run: uv sync --extra dev
+      - name: Compile Python sources
+        run: uv run python -m compileall -q helpers tests
+      - name: Run unit suite
+        run: uv run pytest -m "not e2e"
+      - name: Smoke-test installed CLI
+        run: |
+          uv run video-use doctor --json
+          uv run video-use ingest --help
+
+  ffmpeg-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install test dependencies
+        run: uv sync --extra dev
+      - name: Run real ffmpeg renders
+        run: uv run pytest -m e2e

@@ -10,12 +10,19 @@ Use this at decision points — ambiguous pauses, retake disambiguation,
 cut-point sanity checks. Do NOT call it in a scan loop over every
 utterance; it's an on-demand drill-down, not a background index.
 
+There is also a project-level mode: `--edl <edl.json>` renders every cut
+boundary in one image — the last frame before each cut beside the first frame
+after it — which is what the self-eval pass actually needs. Pointing it at the
+rendered output with `--rendered final.mp4` checks the cuts as they shipped,
+rather than as they were planned.
+
 Usage:
     python helpers/timeline_view.py <video> <start> <end>
     python helpers/timeline_view.py <video> <start> <end> -o out.png
     python helpers/timeline_view.py <video> <start> <end> --n-frames 12
     python helpers/timeline_view.py <video> <start> <end> --transcript <path>
-    python helpers/timeline_view.py --edl <edl.json>   (full-project view — not yet)
+    python helpers/timeline_view.py --edl <edl.json>
+    python helpers/timeline_view.py --edl <edl.json> --rendered final.mp4
 """
 
 from __future__ import annotations
@@ -29,6 +36,11 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+try:
+    from transcript_cache import source_id_from_manifest
+except ImportError:
+    from helpers.transcript_cache import source_id_from_manifest
 
 
 # -------- Frame extraction ---------------------------------------------------
@@ -159,9 +171,54 @@ FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
 ]
 
+# Word labels are drawn from the transcript, so on Korean/Japanese/Chinese
+# footage the mono fonts above render every label as tofu boxes — which
+# silently makes the drill-down view useless on exactly the material that
+# needs the most careful cut inspection.
+CJK_FONT_CANDIDATES = [
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+    "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+    "C:/Windows/Fonts/malgun.ttf",
+]
 
-def load_font(size: int) -> ImageFont.ImageFont:
-    for fp in FONT_CANDIDATES:
+CJK_RANGES = (
+    (0x1100, 0x11FF), (0x3040, 0x30FF), (0x3130, 0x318F),
+    (0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xA960, 0xA97F),
+    (0xAC00, 0xD7A3), (0xD7B0, 0xD7FF), (0xF900, 0xFAFF),
+)
+
+
+def has_cjk(text: str) -> bool:
+    return any(
+        any(lo <= ord(ch) <= hi for lo, hi in CJK_RANGES)
+        for ch in text
+    )
+
+
+def _fc_match_cjk() -> str | None:
+    """Ask fontconfig for a Korean-capable font file, if it is available."""
+    try:
+        out = subprocess.run(
+            ["fc-match", "-f", "%{file}", ":lang=ko"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    except (subprocess.CalledProcessError, OSError):
+        return None
+    return out or None
+
+
+def load_font(size: int, cjk: bool = False) -> ImageFont.ImageFont:
+    candidates = list(FONT_CANDIDATES)
+    if cjk:
+        discovered = _fc_match_cjk()
+        preferred = list(CJK_FONT_CANDIDATES)
+        if discovered:
+            preferred.insert(0, discovered)
+        candidates = preferred + candidates
+
+    for fp in candidates:
         if Path(fp).exists():
             try:
                 return ImageFont.truetype(fp, size)
@@ -266,6 +323,11 @@ def render_timeline(
         # Silence shading (under the waveform)
         words = words_in_range(transcript, start, end) if transcript else []
         silences = find_silences(words, start, end, threshold=0.4) if words else []
+
+        # Word labels come from the transcript — swap in a CJK-capable face if
+        # the speech is not Latin, otherwise every label renders as tofu.
+        if words and has_cjk(" ".join((w.get("text") or "") for w in words)):
+            small_font = load_font(12, cjk=True)
         for a, b in silences:
             xa = time_to_x(a)
             xb = time_to_x(b)
@@ -330,6 +392,235 @@ def render_timeline(
         print(f"saved: {out_path}  ({out_path.stat().st_size // 1024} KB)")
 
 
+# -------- Project-level view (--edl) ----------------------------------------
+#
+# The self-eval pass in SKILL.md has to inspect EVERY cut boundary. Doing that
+# one `timeline_view` call at a time costs a round trip per cut. This mode puts
+# all of them in one image: for each boundary, the last frame before the cut
+# beside the first frame after it. A visual jump, a flash, or a mismatched
+# grade shows up as an obvious discontinuity across the divider.
+
+CUT_MARK = (255, 90, 60)
+PANEL_BG = (28, 28, 34)
+
+
+def resolve_edl_path(maybe_path: str, base: Path) -> Path:
+    p = Path(maybe_path)
+    return p if p.is_absolute() else (base / p).resolve()
+
+
+def load_edl_segments(edl: dict, edit_dir: Path) -> list[dict]:
+    """Flatten an EDL into segments carrying both source and output timings."""
+    sources = edl.get("sources", {})
+    segments: list[dict] = []
+    offset = 0.0
+    for i, r in enumerate(edl.get("ranges", [])):
+        start = float(r["start"])
+        end = float(r["end"])
+        duration = max(0.0, end - start)
+        segments.append({
+            "index": i,
+            "source_name": r["source"],
+            "source_path": resolve_edl_path(sources[r["source"]], edit_dir),
+            "start": start,
+            "end": end,
+            "duration": duration,
+            "offset": offset,
+            "beat": r.get("beat") or r.get("note") or "",
+        })
+        offset += duration
+    return segments
+
+
+def grab_frame(video: Path, t: float, dest: Path) -> Path | None:
+    """Extract a single frame, or None if the time is out of range."""
+    cmd = [
+        "ffmpeg", "-y", "-ss", f"{max(0.0, t):.3f}", "-i", str(video),
+        "-frames:v", "1", "-q:v", "3", "-vf", "scale=320:-2", str(dest),
+    ]
+    r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if r.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
+        return None
+    return dest
+
+
+def _fit(img: Image.Image, height: int) -> Image.Image:
+    return img.resize((max(1, int(height * img.width / img.height)), height), Image.LANCZOS)
+
+
+def render_edl_timeline(
+    edl: dict,
+    edit_dir: Path,
+    out_path: Path,
+    rendered: Path | None = None,
+    edge_pad: float = 0.04,
+) -> None:
+    """One image showing every cut boundary in the edit.
+
+    With `rendered`, frames come from the finished file at output-timeline
+    positions — that is the only way to catch a defect introduced by the render
+    itself (a mis-timed overlay, a grade that shifted, a subtitle sitting under
+    an animation). Without it, frames come from the sources and the view shows
+    what the EDL *intends*.
+    """
+    segments = load_edl_segments(edl, edit_dir)
+    if not segments:
+        raise SystemExit("EDL has no ranges")
+
+    total = sum(s["duration"] for s in segments)
+
+    # Checkpoints: the head of the edit, every internal cut, and the tail.
+    # Each is (label, [(caption, video, timestamp), ...]).
+    checkpoints: list[tuple[str, list[tuple[str, Path, float]]]] = []
+
+    def out_time(seg: dict, local: float) -> float:
+        return seg["offset"] + local
+
+    def frame_ref(seg: dict, local: float) -> tuple[Path, float]:
+        if rendered is not None:
+            return rendered, out_time(seg, local)
+        return seg["source_path"], seg["start"] + local
+
+    first = segments[0]
+    checkpoints.append((
+        "IN  @ 0.00s",
+        [(f"{first['source_name']} {first['beat']}".strip(), *frame_ref(first, edge_pad))],
+    ))
+
+    for a, b in zip(segments, segments[1:]):
+        t = out_time(b, 0.0)
+        checkpoints.append((
+            f"CUT @ {t:.2f}s",
+            [
+                (f"{a['source_name']} out", *frame_ref(a, max(0.0, a["duration"] - edge_pad))),
+                (f"{b['source_name']} in", *frame_ref(b, edge_pad)),
+            ],
+        ))
+
+    last = segments[-1]
+    checkpoints.append((
+        f"OUT @ {total:.2f}s",
+        [(f"{last['source_name']} {last['beat']}".strip(),
+          *frame_ref(last, max(0.0, last["duration"] - edge_pad)))],
+    ))
+
+    thumb_h = 150
+    margin = 40
+    gap = 22
+    canvas_w = 1920
+    header_h = 96
+    bar_h = 46
+    caption_h = 40
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        print(f"rendering {len(checkpoints)} checkpoint(s) from "
+              f"{'rendered output' if rendered else 'sources'}")
+
+        # Pull every frame first so the layout can be measured before drawing.
+        panels: list[tuple[str, list[tuple[str, Image.Image | None]]]] = []
+        for ci, (label, refs) in enumerate(checkpoints):
+            shots: list[tuple[str, Image.Image | None]] = []
+            for si, (caption, video, t) in enumerate(refs):
+                path = grab_frame(video, t, tmp_dir / f"c{ci:03d}_{si}.jpg")
+                img = _fit(Image.open(path).convert("RGB"), thumb_h) if path else None
+                shots.append((caption, img))
+            panels.append((label, shots))
+
+        def panel_width(shots) -> int:
+            widths = [img.width if img else int(thumb_h * 16 / 9) for _, img in shots]
+            return sum(widths) + (len(widths) - 1) * 6
+
+        # Wrap panels into rows that fit the canvas.
+        rows: list[list[int]] = [[]]
+        used = 0
+        for i, (_, shots) in enumerate(panels):
+            w = panel_width(shots)
+            if rows[-1] and used + gap + w > canvas_w - 2 * margin:
+                rows.append([])
+                used = 0
+            rows[-1].append(i)
+            used += w + (gap if len(rows[-1]) > 1 else 0)
+
+        row_h = thumb_h + caption_h + 26
+        canvas_h = header_h + bar_h + 30 + len(rows) * row_h + margin
+        canvas = Image.new("RGB", (canvas_w, canvas_h), BG)
+        draw = ImageDraw.Draw(canvas, "RGBA")
+
+        header_font = load_font(22)
+        label_font = load_font(14)
+        small_font = load_font(12)
+
+        title = (
+            f"EDL — {len(segments)} segment(s), {total:.2f}s total"
+            f"   ·   frames from {'RENDERED OUTPUT' if rendered else 'sources'}"
+        )
+        draw.text((margin, 20), title, fill=FG, font=header_font)
+        draw.text(
+            (margin, 50),
+            "each CUT panel shows the last frame before the cut beside the first frame after it",
+            fill=DIM,
+            font=label_font,
+        )
+
+        # Proportional segment bar — where the time actually goes.
+        bar_y = header_h
+        bar_w = canvas_w - 2 * margin
+        x = margin
+        for i, seg in enumerate(segments):
+            w = int(bar_w * seg["duration"] / total) if total else bar_w
+            shade = PANEL_BG if i % 2 == 0 else (40, 40, 48)
+            draw.rectangle((x, bar_y, x + w, bar_y + bar_h), fill=shade)
+            draw.line((x, bar_y, x, bar_y + bar_h), fill=CUT_MARK, width=2)
+            tag = f"{seg['source_name']} {seg['duration']:.1f}s"
+            if w > 90:
+                draw.text((x + 6, bar_y + 6), tag, fill=FG, font=small_font)
+                if seg["beat"] and w > 160:
+                    draw.text((x + 6, bar_y + 24), seg["beat"][:24], fill=DIM, font=small_font)
+            x += w
+        draw.line((x, bar_y, x, bar_y + bar_h), fill=CUT_MARK, width=2)
+
+        # Checkpoint panels.
+        y = header_h + bar_h + 30
+        for row in rows:
+            cursor = margin
+            for pi in row:
+                label, shots = panels[pi]
+                is_cut = label.startswith("CUT")
+                draw.text((cursor, y), label, fill=CUT_MARK if is_cut else DIM, font=label_font)
+                sy = y + 20
+                sx = cursor
+                for si, (caption, img) in enumerate(shots):
+                    if si > 0:
+                        # The divider IS the cut — a discontinuity reads across it.
+                        draw.rectangle((sx, sy, sx + 4, sy + thumb_h), fill=CUT_MARK)
+                        sx += 6
+                    if img is None:
+                        w = int(thumb_h * 16 / 9)
+                        draw.rectangle((sx, sy, sx + w, sy + thumb_h), fill=PANEL_BG)
+                        draw.text((sx + 8, sy + thumb_h // 2), "frame unavailable",
+                                  fill=DIM, font=small_font)
+                    else:
+                        canvas.paste(img, (sx, sy))
+                        w = img.width
+                    # 캡션은 썸네일 폭 안에서 잘라낸다. 세로 소스는 썸네일이
+                    # 좁아서 고정 글자수로 자르면 옆 패널 위로 넘쳐 겹친다.
+                    label_text = caption
+                    while (label_text and
+                           draw.textlength(label_text, font=small_font) > w - 4):
+                        label_text = label_text[:-1]
+                    if label_text != caption and len(label_text) > 1:
+                        label_text = label_text[:-1] + "…"
+                    draw.text((sx + 2, sy + thumb_h + 4), label_text, fill=DIM, font=small_font)
+                    sx += w
+                cursor = sx + gap
+            y += row_h
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        canvas.save(out_path, "PNG", optimize=True)
+        print(f"saved: {out_path}  ({out_path.stat().st_size // 1024} KB)")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Filmstrip + waveform composite for a video range")
     ap.add_argument("video", type=Path, nargs="?", help="Source video")
@@ -348,12 +639,31 @@ def main() -> None:
         "--edl",
         type=Path,
         default=None,
-        help="(Not yet implemented) Render a full-project timeline from an EDL",
+        help="Render every cut boundary in an EDL as one image (project view)",
+    )
+    ap.add_argument(
+        "--rendered",
+        type=Path,
+        default=None,
+        help="With --edl, pull frames from this finished render at output-timeline "
+             "positions instead of from the sources. This is the self-eval view.",
     )
     args = ap.parse_args()
 
     if args.edl:
-        sys.exit("--edl mode is not implemented yet; use range mode")
+        edl_path = args.edl.resolve()
+        if not edl_path.exists():
+            sys.exit(f"edl not found: {edl_path}")
+        edl = json.loads(edl_path.read_text())
+        edit_dir = edl_path.parent
+
+        rendered = args.rendered.resolve() if args.rendered else None
+        if rendered is not None and not rendered.exists():
+            sys.exit(f"rendered output not found: {rendered}")
+
+        out_path = args.output or (edit_dir / "verify" / "edl_timeline.png")
+        render_edl_timeline(edl, edit_dir, out_path, rendered=rendered)
+        return
 
     if not args.video or args.start is None or args.end is None:
         ap.error("video, start, and end are required")
@@ -368,7 +678,9 @@ def main() -> None:
     # Auto-resolve transcript if not given
     transcript = args.transcript
     if transcript is None:
-        auto = video.parent / "edit" / "transcripts" / f"{video.stem}.json"
+        auto_edit = video.parent / "edit"
+        source_id = source_id_from_manifest(video, auto_edit) or video.stem
+        auto = auto_edit / "transcripts" / f"{source_id}.json"
         if auto.exists():
             transcript = auto
 

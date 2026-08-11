@@ -15,7 +15,8 @@ Three things must exist on this machine:
 
 1. The `video-use` repo cloned somewhere stable.
 2. `ffmpeg` on `$PATH` (plus optional `yt-dlp` for online sources).
-3. An ElevenLabs API key in `.env` at the repo root (for Scribe transcription).
+3. An ElevenLabs API key in `.env` at the repo root (for a checkout) or
+   `~/.config/video-use/.env` (for a wheel install).
 
 And one thing must be true about the current agent:
 
@@ -33,7 +34,7 @@ And one thing must be true about the current agent:
 ### 1. Clone to a stable path
 
 ```bash
-test -d ~/Developer/video-use || git clone https://github.com/browser-use/video-use ~/Developer/video-use
+test -d ~/Developer/video-use || git clone https://github.com/newunivers-company/nu-video-use ~/Developer/video-use
 cd ~/Developer/video-use
 ```
 
@@ -46,7 +47,7 @@ If the repo is already there, `git pull --ff-only` and continue.
 command -v uv >/dev/null && uv sync || pip install -e .
 ```
 
-`pyproject.toml` lists `requests`, `librosa`, `matplotlib`, `pillow`, `numpy`. No console scripts — helpers are invoked directly as `python helpers/<name>.py`.
+`pyproject.toml` lists `requests`, `pillow`, `numpy` — deliberately small, so a cold install is seconds rather than minutes. It installs the `video-use` command; direct `python helpers/<name>.py` invocation remains supported. `uv sync --extra dev` additionally installs `pytest` for the regression suite in `tests/`.
 
 ### 3. Install ffmpeg (+ optional yt-dlp)
 
@@ -59,7 +60,8 @@ command -v yt-dlp >/dev/null || brew install yt-dlp     # optional
 
 # Debian / Ubuntu
 # sudo apt-get update && sudo apt-get install -y ffmpeg
-# pip install yt-dlp
+# uv tool install yt-dlp   # preferred isolated CLI install
+# pip install yt-dlp       # fallback
 
 # Arch
 # sudo pacman -S ffmpeg yt-dlp
@@ -115,6 +117,11 @@ Scribe (ElevenLabs) does all transcription. Without a key, nothing transcribes.
 
     Never echo the key back in tool output. Never commit `.env`.
 
+    For a wheel-only install, write the same line to
+    `~/.config/video-use/.env` with mode 600. `VIDEO_USE_ENV_FILE` may point to
+    another protected dotenv file; an exported `ELEVENLABS_API_KEY` has highest
+    priority.
+
 3. Sanity check with a cheap, quota-free call:
 
     ```bash
@@ -130,7 +137,9 @@ Scribe (ElevenLabs) does all transcription. Without a key, nothing transcribes.
 Run one real thing. Prefer the lightest verification that still proves the pipeline is wired up:
 
 ```bash
-python ~/Developer/video-use/helpers/timeline_view.py --help >/dev/null && echo "helpers OK"
+video-use doctor
+video-use ingest --help >/dev/null && echo "ingest OK"
+video-use timeline --help >/dev/null && echo "helpers OK"
 ffprobe -version | head -1
 ```
 
@@ -144,6 +153,32 @@ Tell the user, in one short message:
 - That they should `cd` into their footage folder and start their agent there (e.g. `claude`).
 - That a good first message is: *"edit these into a launch video"* or *"inventory these takes and propose a strategy."*
 - That all outputs land in `<videos_dir>/edit/` — the repo stays clean.
+
+## Optional: offline transcription
+
+Only needed if the user wants to transcribe without Scribe — no per-hour billing, no audio leaving the machine. Skip this at install time and come back when they ask.
+
+The engines pin incompatible torch versions (WhisperX forces `torch==2.8`, which would break the others), so each gets its own interpreter. Keep them **outside** the project venv, which stays at ~90MB.
+
+```bash
+# WhisperX — ko/en and other space-separated scripts
+uv venv --python 3.12 ~/asr-lab/envs/whisperx
+VIRTUAL_ENV=~/asr-lab/envs/whisperx uv pip install whisperx
+
+# Qwen3-ASR — zh/ja, plus speaker labelling and audio events
+uv venv --python 3.13 ~/asr-lab/envs/qwen
+VIRTUAL_ENV=~/asr-lab/envs/qwen uv pip install torch torchaudio --torch-backend=cu128
+VIRTUAL_ENV=~/asr-lab/envs/qwen uv pip install 'transformers>=5.13' accelerate \
+    soundfile librosa soynlp nagisa speechbrain scikit-learn
+```
+
+`helpers/asr_local.py` finds these by default; `VIDEO_USE_WHISPERX_PYTHON` and `VIDEO_USE_QWEN_PYTHON` override the paths. A CUDA GPU is expected — CPU works but is slow enough to be impractical for anything beyond a test clip.
+
+Verify:
+
+```bash
+python helpers/asr_local.py <some_clip.mp4> --language ko -o /tmp/t.json
+```
 
 ## Keeping the skill current
 
