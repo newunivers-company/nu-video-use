@@ -78,6 +78,7 @@ Helpers (`helpers/transcribe.py`, `helpers/render.py`, etc.) live alongside this
 - **`timeline_view.py <video> <start> <end>`** — filmstrip + waveform PNG. On-demand visual drill-down. **Not a scan tool** — use it at decision points, not constantly.
 - **`timeline_view.py --edl <edl.json> [--rendered final.mp4]`** — project view: every cut boundary in one image, the last frame before each cut beside the first frame after it, plus a proportional segment bar. With `--rendered` the frames come from the finished file at output-timeline positions — **this is the self-eval view** (step 7), and one call replaces a per-boundary loop.
 - **`render.py <edl.json> -o <out>`** — per-segment extract → concat → overlays (PTS-shifted) → subtitles LAST → loudness normalization. Quality ladder: default is final (1080p, `fast`, CRF 20), `--preview` is 1080p `medium` CRF 22 (evaluable for QC), `--draft` is 720p `ultrafast` CRF 28 (cut-point verification only — too degraded to judge grade or subtitle legibility). `--build-subtitles` generates master.srt inline. `--no-subtitles` skips them. `--no-loudnorm` skips the -14 LUFS normalization, which is **on by default**.
+- **`verify.py <edl.json> --rendered <out.mp4>`** — machine self-eval. Exits non-zero on failure. Checks duration, A/V drift, black frames at cuts, audio pops, caption visibility, delivery spec, loudness. Run this **before** looking at anything.
 - **`grade.py <in> -o <out>`** — ffmpeg filter chain grade. **Auto-analysis is the default mode**; `--preset <name>` for a fixed look, `--filter '<raw>'` for custom, `--analyze <clip>` to see what auto would do without writing a file, `--list-presets` to dump them all.
 
 For animations, create `<edit>/animations/slot_<id>/` with `Bash` and spawn a sub-agent via the `Agent` tool.
@@ -90,15 +91,23 @@ For animations, create `<edit>/animations/slot_<id>/` with `Bash` and spawn a su
 4. **Propose strategy.** 4–8 sentences: shape, take choices, cut direction, animation plan, grade direction, subtitle style, length estimate. **Wait for confirmation.**
 5. **Execute.** Produce `edl.json` via the editor sub-agent brief. Drill into `timeline_view` at ambiguous moments. Build animations in parallel sub-agents. Apply grade per-segment. Compose via `render.py`.
 6. **Preview.** `render.py --preview`.
-7. **Self-eval (before showing the user).** Run `timeline_view` on the **rendered output** (not the sources) at every cut boundary (±1.5s window). Check each image for:
-   - Visual discontinuity / flash / jump at the cut
-   - Waveform spike at the boundary (audio pop that slipped past the 30ms fade)
-   - Subtitle hidden behind an overlay (Rule 1 violation)
-   - Overlay misaligned or showing wrong frames (Rule 4 violation)
+7. **Self-eval (before showing the user).** Two passes, machine first.
 
-   Also sample: first 2s, last 2s, and 2–3 mid-points — check grade consistency, subtitle readability, overall coherence. Run `ffprobe` on the output to verify duration matches the EDL expectation.
+   **7a. `verify.py <edl.json> --rendered <out.mp4>`** — exits non-zero on failure and prints what broke and where. It checks the things that fail *silently*: duration against the EDL, A/V drift (audio drifting from video accumulates per cut and ends as lip-sync failure), black or single-colour frames at cut boundaries and at the head/tail, audio pops at boundaries (a missing 30ms fade, Rule 3), captions that never actually rendered or got covered (Rule 1), delivery spec against the EDL's `output` block, and integrated loudness.
 
-   If anything fails: fix → re-render → re-eval. **Cap at 3 self-eval passes** — if issues remain after 3, flag them to the user rather than looping forever. Only present the preview once the self-eval passes.
+   Every defect ever found in this pipeline produced a file that rendered successfully and played. ffmpeg almost never errors — it produces *something*. **Do not rely on your own attention for this pass.**
+
+   **7b. `timeline_view --edl <edl.json> --rendered <out.mp4>`** — one image of every cut boundary, for what a machine cannot judge: is the cut *good*? Framing, eyeline, whether the beat lands, grade consistency across sources.
+
+   If 7a fails: fix → re-render → re-verify. **Cap at 3 passes** — if issues remain after 3, flag them to the user rather than looping forever. Only present the preview once 7a passes and 7b looks right.
+
+   **Not every finding is a defect.** If a source ends on a fade to black with narration over it, the black frame is inherited intent, not a mistake. Record the decision in the EDL rather than ignoring the check — the finding stays visible as a warning, and the next edit still gets caught:
+
+   ```json
+   "accept": ["black_frame"]
+   ```
+
+   Only add this after you have looked and decided. It is a record that you saw it, not a way to make the checker quiet.
 8. **Iterate + persist.** Natural-language feedback, re-plan, re-render. Never re-transcribe. Final render on confirmation. Append to `project.md`.
 
 ## Cut craft (techniques)

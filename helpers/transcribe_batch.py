@@ -62,6 +62,16 @@ def main() -> None:
              "the automatic count is unreliable on ~1s phrases.",
     )
     ap.add_argument(
+        "--separate",
+        action="store_true",
+        help="Local engines only. Runs analysis on an HTDemucs vocals stem instead "
+             "of the mix (the render always uses the original audio). "
+             "MEASURED NOT TO HELP cut finding on this project's material: against "
+             "the audio that actually plays it bought +0.5dB of gap contrast and "
+             "cost 13 of 149 cut candidates. Left in for material where music "
+             "genuinely masks dialogue — measure before trusting it. Stems cached.",
+    )
+    ap.add_argument(
         "--detect-events",
         action="store_true",
         help="Local engines only. Tags (laughs)/(applause)/(crying)/(sigh) with an "
@@ -102,21 +112,30 @@ def main() -> None:
         return
 
     if args.engine != "scribe":
-        from asr_local import diarize_many, tag_events_many, transcribe_many
+        from asr_local import (diarize_many, separate_many, tag_events_many,
+                               transcribe_many)
 
         engine = "auto" if args.engine == "local" else args.engine
         out_paths = [edit_dir / "transcripts" / f"{v.stem}.json" for v in pending]
+
+        stems = None
+        if args.separate:
+            print("separating vocals (analysis only — the render still uses the mix)")
+            t0 = time.time()
+            stems = separate_many(pending, edit_dir / "stems")
+            print(f"done in {time.time() - t0:.1f}s  ({len(stems)}/{len(pending)} stems)")
+
         print(f"transcribing {len(pending)} files locally (one worker process)")
         t0 = time.time()
         written = transcribe_many(
-            pending, out_paths, engine=engine, language=args.language)
+            pending, out_paths, engine=engine, language=args.language, stems=stems)
         print(f"\ndone in {time.time() - t0:.1f}s  ({len(written)}/{len(pending)} written)")
 
         if args.diarize:
             print(f"labelling speakers "
                   f"({'n=' + str(args.num_speakers) if args.num_speakers else 'count estimated'})")
             t0 = time.time()
-            n = diarize_many(pending, out_paths, num_speakers=args.num_speakers)
+            n = diarize_many(pending, out_paths, num_speakers=args.num_speakers, stems=stems)
             print(f"done in {time.time() - t0:.1f}s  ({n}/{len(written)} labelled)")
             if not args.num_speakers:
                 print("  note: the automatic speaker count is unreliable on short "
@@ -125,7 +144,7 @@ def main() -> None:
         if args.detect_events:
             print("tagging audio events ((laughs), (applause), (crying) …)")
             t0 = time.time()
-            n = tag_events_many(pending, out_paths)
+            n = tag_events_many(pending, out_paths, stems=stems)
             print(f"done in {time.time() - t0:.1f}s  ({n}/{len(written)} scanned)")
 
         if len(written) != len(pending):

@@ -82,9 +82,12 @@ def merge_spans(spans: list[tuple[float, float, str, float]],
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Audio event tagging")
-    ap.add_argument("audio")
-    ap.add_argument("--transcript", required=True)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("audio", nargs="?")
+    ap.add_argument("--transcript")
+    ap.add_argument("--out")
+    ap.add_argument("--manifest",
+                    help="배치 모드. [{audio,transcript,out}] JSON. AST 로드가 "
+                         "파일마다 반복되면 후처리가 전사보다 12배 비싸진다.")
     ap.add_argument("--window", type=float, default=2.0)
     ap.add_argument("--hop", type=float, default=1.0)
     ap.add_argument("--threshold", type=float, default=0.30,
@@ -93,18 +96,33 @@ def main() -> None:
     ap.add_argument("--model", default="MIT/ast-finetuned-audioset-10-10-0.4593")
     args = ap.parse_args()
 
+    if args.manifest:
+        jobs = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    elif args.audio and args.transcript and args.out:
+        jobs = [{"audio": args.audio, "transcript": args.transcript, "out": args.out}]
+    else:
+        ap.error("단일 파일 모드는 audio + --transcript + --out, "
+                 "배치 모드는 --manifest 가 필요합니다")
+
     import torch
     from transformers import AutoFeatureExtractor, AutoModelForAudioClassification
 
-    payload = json.loads(Path(args.transcript).read_text(encoding="utf-8"))
-    pcm = read_wav16k(args.audio)
-    sr = 16000
-    duration = len(pcm) / sr
-
+    # 모델은 한 번만 로드한다. 파일마다 다시 만들면 후처리가 전사보다 12배 비싸진다.
     device = "cuda" if torch.cuda.is_available() else "cpu"
     fe = AutoFeatureExtractor.from_pretrained(args.model)
     model = AutoModelForAudioClassification.from_pretrained(args.model).to(device).eval()
     id2label = model.config.id2label
+    log(f"[events] classifier loaded on {device} ({len(jobs)} job(s))")
+
+    for job_i, job in enumerate(jobs, start=1):
+        _tag_one(job, fe, model, id2label, torch, device, args, job_i, len(jobs))
+
+
+def _tag_one(job, fe, model, id2label, torch, device, args, job_i, n_jobs) -> None:
+    payload = json.loads(Path(job["transcript"]).read_text(encoding="utf-8"))
+    pcm = read_wav16k(job["audio"])
+    sr = 16000
+    duration = len(pcm) / sr
 
     win_n, hop_n = int(args.window * sr), int(args.hop * sr)
     starts = list(range(0, max(1, len(pcm) - win_n + 1), hop_n)) or [0]
@@ -131,8 +149,6 @@ def main() -> None:
                               BEAT_EVENTS[label], float(probs[idx])))
 
     merged = merge_spans(spans)
-    log(f"[events] {len(starts)} windows → {len(spans)} hits → {len(merged)} events")
-
     events = [{"text": f"({lab})", "start": round(s, 3), "end": round(e, 3),
                "type": "audio_event", "speaker_id": None, "confidence": round(sc, 3)}
               for s, e, lab, sc in merged]
@@ -160,9 +176,9 @@ def main() -> None:
         "music_note": ("배경음악이 우세합니다 — 침묵 기반 컷 후보를 신뢰하지 마세요"
                        if music_ratio >= 0.5 else None),
     }
-    Path(args.out).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    log(f"[events] {len(events)} event(s) {sorted({e['text'] for e in events})}  "
-        f"music={music_ratio:.0%} → {args.out}")
+    Path(job["out"]).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    log(f"[events] [{job_i}/{n_jobs}] {Path(job['audio']).name} "
+        f"{len(events)} event(s) {sorted({e['text'] for e in events})} music={music_ratio:.0%}")
 
 
 if __name__ == "__main__":

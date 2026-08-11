@@ -76,9 +76,12 @@ def phrases_from_words(words: list[dict]) -> list[dict]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Phrase-level speaker labelling")
-    ap.add_argument("audio")
-    ap.add_argument("--transcript", required=True)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("audio", nargs="?")
+    ap.add_argument("--transcript")
+    ap.add_argument("--out")
+    ap.add_argument("--manifest",
+                    help="배치 모드. [{audio,transcript,out}] JSON. ECAPA 로드가 "
+                         "파일마다 반복되면 후처리가 전사보다 6배 비싸진다.")
     ap.add_argument("--num-speakers", type=int, default=None,
                     help="아는 경우 지정. 생략하면 코사인 거리 임계로 추정한다.")
     ap.add_argument("--threshold", type=float, default=0.65,
@@ -88,16 +91,36 @@ def main() -> None:
     ap.add_argument("--max-speakers", type=int, default=6)
     args = ap.parse_args()
 
+    if args.manifest:
+        jobs = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    elif args.audio and args.transcript and args.out:
+        jobs = [{"audio": args.audio, "transcript": args.transcript, "out": args.out}]
+    else:
+        ap.error("단일 파일 모드는 audio + --transcript + --out, "
+                 "배치 모드는 --manifest 가 필요합니다")
+
     import torch
     from sklearn.cluster import AgglomerativeClustering
     from speechbrain.inference.speaker import EncoderClassifier
 
-    payload = json.loads(Path(args.transcript).read_text(encoding="utf-8"))
+    # 모델은 한 번만 로드한다. 파일마다 다시 만들면 후처리가 전사보다 6배 비싸진다.
+    encoder = EncoderClassifier.from_hparams(
+        source="speechbrain/spkrec-ecapa-voxceleb",
+        savedir=str(Path.home() / "asr-lab/results/_sb_ecapa"),
+        run_opts={"device": "cuda" if torch.cuda.is_available() else "cpu"})
+    log(f"[diarize] encoder loaded ({len(jobs)} job(s))")
+
+    for job_i, job in enumerate(jobs, start=1):
+        _label_one(job, encoder, torch, AgglomerativeClustering, args, job_i, len(jobs))
+
+
+def _label_one(job, encoder, torch, AgglomerativeClustering, args, job_i, n_jobs) -> None:
+    payload = json.loads(Path(job["transcript"]).read_text(encoding="utf-8"))
     phrases = phrases_from_words(payload["words"])
     if not phrases:
-        log("[diarize] no words — nothing to label")
-        Path(args.out).write_text(json.dumps(payload, ensure_ascii=False),
-                                  encoding="utf-8")
+        log(f"[diarize] [{job_i}/{n_jobs}] no words — nothing to label")
+        Path(job["out"]).write_text(json.dumps(payload, ensure_ascii=False),
+                                    encoding="utf-8")
         return
 
     # torchaudio.load now routes through torchcodec, which needs a matching
@@ -106,7 +129,7 @@ def main() -> None:
     # fragile dependency from the chain.
     import wave as wavemod
 
-    with wavemod.open(args.audio, "rb") as f:
+    with wavemod.open(job["audio"], "rb") as f:
         sr = f.getframerate()
         n_ch = f.getnchannels()
         raw = f.readframes(f.getnframes())
@@ -116,11 +139,6 @@ def main() -> None:
     if sr != 16000:
         raise SystemExit(f"expected 16kHz audio, got {sr}Hz")
     wav = torch.from_numpy(pcm).unsqueeze(0)
-
-    encoder = EncoderClassifier.from_hparams(
-        source="speechbrain/spkrec-ecapa-voxceleb",
-        savedir=str(Path.home() / "asr-lab/results/_sb_ecapa"),
-        run_opts={"device": "cuda" if torch.cuda.is_available() else "cpu"})
 
     embs, usable = [], []
     for i, ph in enumerate(phrases):
@@ -132,8 +150,6 @@ def main() -> None:
             e = encoder.encode_batch(seg).squeeze().cpu().numpy()
         embs.append(e / (np.linalg.norm(e) + 1e-9))
         usable.append(i)
-
-    log(f"[diarize] {len(phrases)} phrases, {len(usable)} long enough to embed")
 
     if len(usable) < 2:
         # 화자를 나눌 근거가 없다. 전부 한 명으로 둔다.
@@ -179,8 +195,9 @@ def main() -> None:
         "threshold": args.threshold,
         "note": "phrase-level; no overlap handling",
     }
-    Path(args.out).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    log(f"[diarize] {n_spk} speaker(s) → {args.out}")
+    Path(job["out"]).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    log(f"[diarize] [{job_i}/{n_jobs}] {Path(job['audio']).name} "
+        f"{len(phrases)} phrases ({len(usable)} embedded) → {n_spk} speaker(s)")
 
 
 if __name__ == "__main__":

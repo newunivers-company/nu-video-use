@@ -358,6 +358,39 @@ def select_engine(language: str | None) -> str:
     return "whisperx"
 
 
+def separate_many(
+    sources: list[Path],
+    cache_dir: Path,
+    worker_python: str | None = None,
+) -> dict[Path, Path]:
+    """Produce a vocals-only stem per source, cached. Returns {source: stem}.
+
+    Analysis only — never render from these. The stems carry separation
+    artifacts and have the score stripped out; using them as output audio would
+    wreck the piece. What they buy is a silence premise that actually holds:
+    measured, the level difference between speech and the gaps the transcript
+    claims are silent went from 2.6 dB (unusable) to 14.3 dB on scored Chinese
+    drama, and 7.3 → 23.2 dB on comparatively clean Korean.
+    """
+    worker = Path(__file__).resolve().parent / "asr_separate_worker.py"
+    python = resolve_worker_python("qwen3", worker_python)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    mapping = {src: cache_dir / f"{src.stem}.vocals.wav" for src in sources}
+    jobs = [{"audio": str(s), "out": str(o)} for s, o in mapping.items()]
+    todo = [j for j in jobs if not Path(j["out"]).exists()]
+    if todo:
+        with tempfile.TemporaryDirectory() as td:
+            manifest = Path(td) / "manifest.json"
+            manifest.write_text(json.dumps(jobs, ensure_ascii=False), encoding="utf-8")
+            proc = subprocess.run([str(python), str(worker), "--manifest", str(manifest)],
+                                  capture_output=True, text=True)
+            if proc.returncode != 0:
+                tail = proc.stderr.strip().splitlines()[-1][:200] if proc.stderr else "?"
+                print(f"  separation failed: {tail}")
+    return {s: o for s, o in mapping.items() if o.exists()}
+
+
 def transcribe_many(
     sources: list[Path],
     out_paths: list[Path],
@@ -367,6 +400,7 @@ def transcribe_many(
     device: str = "cuda",
     compute_type: str = "float16",
     worker_python: str | None = None,
+    stems: dict[Path, Path] | None = None,
 ) -> list[Path]:
     """Transcribe a whole directory in ONE worker process per engine.
 
@@ -388,8 +422,12 @@ def transcribe_many(
         wav_dir = Path(td)
         jobs = []
         for src, out in zip(sources, out_paths):
-            wav = wav_dir / f"{src.stem}.wav"
-            extract_audio(src, wav)
+            # A vocals stem, when we have one, replaces the mix for analysis.
+            if stems and src in stems:
+                wav = stems[src]
+            else:
+                wav = wav_dir / f"{src.stem}.wav"
+                extract_audio(src, wav)
             jobs.append({"audio": str(wav), "out": str(out), "language": language})
 
         manifest = wav_dir / "manifest.json"
@@ -425,6 +463,7 @@ def diarize_many(
     num_speakers: int | None = None,
     threshold: float = 0.65,
     worker_python: str | None = None,
+    stems: dict[Path, Path] | None = None,
 ) -> int:
     """Fill `speaker_id` on already-written transcripts, in place.
 
@@ -438,7 +477,7 @@ def diarize_many(
         "asr_diarize_worker.py", sources, transcript_paths, worker_python,
         extra=(["--threshold", str(threshold)]
                + (["--num-speakers", str(num_speakers)] if num_speakers else [])),
-        label="diarization")
+        label="diarization", stems=stems)
 
 
 def tag_events_many(
@@ -446,6 +485,7 @@ def tag_events_many(
     transcript_paths: list[Path],
     threshold: float = 0.30,
     worker_python: str | None = None,
+    stems: dict[Path, Path] | None = None,
 ) -> int:
     """Add `(laughs)` / `(applause)` style entries, in place.
 
@@ -458,7 +498,7 @@ def tag_events_many(
     """
     return _postprocess_many(
         "asr_events_worker.py", sources, transcript_paths, worker_python,
-        extra=["--threshold", str(threshold)], label="event tagging")
+        extra=["--threshold", str(threshold)], label="event tagging", stems=stems)
 
 
 def _postprocess_many(
@@ -468,6 +508,7 @@ def _postprocess_many(
     worker_python: str | None,
     extra: list[str],
     label: str,
+    stems: dict[Path, Path] | None = None,
 ) -> int:
     """Run a per-file transcript post-processor in the qwen environment.
 
@@ -477,22 +518,29 @@ def _postprocess_many(
     worker = Path(__file__).resolve().parent / worker_name
     python = resolve_worker_python("qwen3", worker_python)
 
-    ok = 0
     with tempfile.TemporaryDirectory() as td:
+        jobs = []
         for src, tr in zip(sources, transcript_paths):
             if not tr.exists():
                 continue
-            wav = Path(td) / f"{src.stem}.wav"
-            extract_audio(src, wav)
-            cmd = [str(python), str(worker), str(wav),
-                   "--transcript", str(tr), "--out", str(tr), *extra]
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-            if proc.returncode == 0:
-                ok += 1
+            if stems and src in stems:
+                wav = stems[src]
             else:
-                tail = proc.stderr.strip().splitlines()[-1][:120] if proc.stderr else "?"
-                print(f"  {label} failed for {src.name}: {tail}")
-    return ok
+                wav = Path(td) / f"{src.stem}.wav"
+                extract_audio(src, wav)
+            jobs.append({"audio": str(wav), "transcript": str(tr), "out": str(tr)})
+        if not jobs:
+            return 0
+
+        manifest = Path(td) / "manifest.json"
+        manifest.write_text(json.dumps(jobs, ensure_ascii=False), encoding="utf-8")
+        cmd = [str(python), str(worker), "--manifest", str(manifest), *extra]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            tail = proc.stderr.strip().splitlines()[-1][:200] if proc.stderr else "?"
+            print(f"  {label} failed: {tail}")
+            return 0
+    return len(jobs)
 
 
 ENGINES = {
