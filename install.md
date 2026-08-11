@@ -15,7 +15,8 @@ Three things must exist on this machine:
 
 1. The `video-use` repo cloned somewhere stable.
 2. `ffmpeg` on `$PATH` (plus optional `yt-dlp` for online sources).
-3. An ElevenLabs API key in `.env` at the repo root (for Scribe transcription).
+3. An ElevenLabs API key in `.env` at the repo root (for a checkout) or
+   `~/.config/video-use/.env` (for a wheel install).
 
 And one thing must be true about the current agent:
 
@@ -59,7 +60,8 @@ command -v yt-dlp >/dev/null || brew install yt-dlp     # optional
 
 # Debian / Ubuntu
 # sudo apt-get update && sudo apt-get install -y ffmpeg
-# pip install yt-dlp
+# uv tool install yt-dlp   # preferred isolated CLI install
+# pip install yt-dlp       # fallback
 
 # Arch
 # sudo pacman -S ffmpeg yt-dlp
@@ -115,6 +117,11 @@ Scribe (ElevenLabs) does all transcription. Without a key, nothing transcribes.
 
     Never echo the key back in tool output. Never commit `.env`.
 
+    For a wheel-only install, write the same line to
+    `~/.config/video-use/.env` with mode 600. `VIDEO_USE_ENV_FILE` may point to
+    another protected dotenv file; an exported `ELEVENLABS_API_KEY` has highest
+    priority.
+
 3. Sanity check with a cheap, quota-free call:
 
     ```bash
@@ -131,6 +138,7 @@ Run one real thing. Prefer the lightest verification that still proves the pipel
 
 ```bash
 video-use doctor
+video-use ingest --help >/dev/null && echo "ingest OK"
 video-use timeline --help >/dev/null && echo "helpers OK"
 ffprobe -version | head -1
 ```

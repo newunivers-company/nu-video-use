@@ -72,6 +72,7 @@ Helpers (`helpers/transcribe.py`, `helpers/render.py`, etc.) live alongside this
 
 ## Helpers
 
+- **`ingest.py <url> [<url> ...]`** — safe `yt-dlp` wrapper for online sources. Defaults to `edit/downloads`, no playlists, max 1080p/2 GB, and blocks local/private-network targets. Writes `ingest-manifest.json` with provenance. Use `--start` / `--end` for a section or `--audio-only` for M4A.
 - **`transcribe.py <video>`** — single-file Scribe call. `--num-speakers N` and `--language <iso>` optional. Cached.
 - **`transcribe_batch.py <videos_dir>`** — batch transcription. `--engine scribe` (default, hosted) or `--engine local` (offline, free). Same `--language` / `--num-speakers` flags. See **Transcription engines** below.
 - **`asr_local.py <video>`** — single-file local transcription, same output schema as Scribe.
@@ -91,7 +92,7 @@ For animations, create `<edit>/animations/slot_<id>/` with `Bash` and spawn a su
 
 ## The process
 
-1. **Inventory.** `ffprobe` every source. `transcribe_batch.py` on the directory; it writes collision-safe IDs to `sources.json`. `pack_transcripts.py` produces `takes_packed.md`. Sample one or two `timeline_view`s for a visual first impression.
+1. **Inventory.** For online sources, run `video-use ingest <url> --output-dir <videos_dir>/edit/downloads` first and retain its provenance manifest. `ffprobe` every source. `transcribe_batch.py` on the directory; it writes collision-safe IDs to `sources.json`. `pack_transcripts.py` produces `takes_packed.md`. Sample one or two `timeline_view`s for a visual first impression.
 2. **Pre-scan for problems.** One pass over `takes_packed.md` to note verbal slips, obvious mis-speaks, or phrasings to avoid. Plain list, feed into the editor brief.
 3. **Converse.** Describe what you see in plain English. Ask questions *shaped by the material*. Collect: content type, target length/aspect, aesthetic/brand direction, pacing feel, must-preserve moments, must-cut moments, animation and grade preferences, subtitle needs. Do not use a fixed checklist — the right questions are different every time.
 4. **Propose strategy.** 4–8 sentences: shape, take choices, cut direction, animation plan, grade direction, subtitle style, length estimate. **Wait for confirmation.**

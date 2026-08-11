@@ -29,7 +29,9 @@ jobs:
       - name: Run unit suite
         run: uv run pytest -m "not e2e"
       - name: Smoke-test installed CLI
-        run: uv run video-use doctor --json
+        run: |
+          uv run video-use doctor --json
+          uv run video-use ingest --help
 
   ffmpeg-e2e:
     runs-on: ubuntu-latest

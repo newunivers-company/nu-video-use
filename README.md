@@ -73,10 +73,15 @@ cp .env.example .env
 $EDITOR .env                    # ELEVENLABS_API_KEY=...
 ```
 
+Wheel installs can instead keep the key in `~/.config/video-use/.env`, or set
+`VIDEO_USE_ENV_FILE=/secure/path/video-use.env`. An exported
+`ELEVENLABS_API_KEY` always takes precedence.
+
 Installation also provides a single command-line front door:
 
 ```bash
 video-use doctor
+video-use ingest 'https://example.com/video' --output-dir /path/to/videos/edit/downloads
 video-use transcribe /path/to/videos --language ko
 video-use pack --edit-dir /path/to/videos/edit
 video-use validate /path/to/videos/edit/edl.json
@@ -85,6 +90,12 @@ video-use verify /path/to/videos/edit/edl.json --rendered /path/to/videos/edit/f
 ```
 
 The original `python helpers/<name>.py` commands remain supported for agents.
+
+`video-use ingest` wraps `yt-dlp` with bounded playlists, a 1080p/2 GB default,
+optional time-section downloads, private-network URL blocking, duplicate
+archives, and an atomic `ingest-manifest.json` containing source and license
+metadata. Use `--audio-only` for M4A extraction and `--help` for the complete
+safe subset.
 
 ## Tests
 

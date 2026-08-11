@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -25,6 +24,11 @@ import time
 from pathlib import Path
 
 import requests
+
+try:
+    from credentials import load_env_value
+except ImportError:
+    from helpers.credentials import load_env_value
 
 try:
     from transcript_cache import (
@@ -46,19 +50,14 @@ SCRIBE_URL = "https://api.elevenlabs.io/v1/speech-to-text"
 
 
 def load_api_key() -> str:
-    for candidate in [Path(__file__).resolve().parent.parent / ".env", Path(".env")]:
-        if candidate.exists():
-            for line in candidate.read_text().splitlines():
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                if k.strip() == "ELEVENLABS_API_KEY":
-                    return v.strip().strip('"').strip("'")
-    v = os.environ.get("ELEVENLABS_API_KEY", "")
-    if not v:
-        sys.exit("ELEVENLABS_API_KEY not found in .env or environment")
-    return v
+    value = load_env_value(
+        "ELEVENLABS_API_KEY", repo_root=Path(__file__).resolve().parent.parent)
+    if not value:
+        sys.exit(
+            "ELEVENLABS_API_KEY not found in the environment, VIDEO_USE_ENV_FILE, "
+            "the checkout .env, or ~/.config/video-use/.env"
+        )
+    return value
 
 
 def extract_audio(video_path: Path, dest: Path) -> None:

@@ -14,6 +14,12 @@ This project follows Semantic Versioning. Dates use ISO 8601.
 - Standardize delivery audio at 48 kHz stereo and expand render verification to
   height, SAR, pixel format, codec, and audio stream properties.
 - Add the `video-use` CLI, `doctor` diagnostics, and GitHub Actions coverage.
+- Add `video-use ingest`, a bounded `yt-dlp` wrapper with private-network URL
+  blocking, section-aware duplicate handling, and atomic provenance manifests.
+- Validate hosted and local Korean ASR routes against a real CC-licensed,
+  two-speaker interview segment; record the decision in the pilot report.
+- Support wheel-safe credential lookup through `VIDEO_USE_ENV_FILE` and
+  `~/.config/video-use/.env`, shared by `doctor` and Scribe transcription.
 
 ## 0.1.0
 

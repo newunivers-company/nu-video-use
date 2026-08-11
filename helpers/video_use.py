@@ -16,11 +16,17 @@ import sys
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
+try:
+    from .credentials import load_env_value
+except ImportError:
+    from credentials import load_env_value
+
 
 HELPERS = Path(__file__).resolve().parent
 REPO_ROOT = HELPERS.parent
 
 COMMANDS = {
+    "ingest": "ingest.py",
     "transcribe": "transcribe_batch.py",
     "transcribe-one": "transcribe.py",
     "asr-local": "asr_local.py",
@@ -52,18 +58,7 @@ def _tool_version(command: str) -> str | None:
 
 
 def _has_api_key() -> bool:
-    if os.environ.get("ELEVENLABS_API_KEY"):
-        return True
-    dotenv = REPO_ROOT / ".env"
-    if not dotenv.exists():
-        return False
-    try:
-        return any(
-            line.startswith("ELEVENLABS_API_KEY=") and bool(line.partition("=")[2].strip())
-            for line in dotenv.read_text(encoding="utf-8").splitlines()
-        )
-    except OSError:
-        return False
+    return bool(load_env_value("ELEVENLABS_API_KEY", repo_root=REPO_ROOT))
 
 
 def doctor() -> tuple[dict, bool]:
