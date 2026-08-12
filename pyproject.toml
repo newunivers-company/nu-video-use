@@ -52,7 +52,7 @@ omit = [
 ]
 
 [tool.coverage.report]
-fail_under = 51
+fail_under = 57
 show_missing = true
 skip_covered = true
 
@@ -64,4 +64,4 @@ build-backend = "setuptools.build_meta"
 packages = ["helpers"]
 
 [tool.setuptools.package-data]
-helpers = ["asr_models.json", "edl.schema.json"]
+helpers = ["asr_models.json", "edl.schema.json", "release-evidence.json"]

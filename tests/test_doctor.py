@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import video_use
@@ -57,3 +58,39 @@ def test_doctor_deep_probe_only_fails_installed_broken_asr(tmp_path, monkeypatch
     )
     _report, healthy = video_use.doctor(deep=True, project_dir=tmp_path)
     assert not healthy
+
+
+def test_deep_probe_fails_when_imports_work_but_cuda_is_unavailable(
+    tmp_path, monkeypatch
+):
+    python = tmp_path / "python"
+    python.write_text("stub", encoding="utf-8")
+    monkeypatch.setattr(
+        video_use,
+        "_command_text",
+        lambda command, timeout=15: json.dumps({
+            "torch": "2.8.0+cu128", "cuda_available": False,
+        }),
+    )
+
+    result = video_use._deep_asr_probe(python, ["whisperx"])
+
+    assert result["import_ok"] is True
+    assert result["cuda_available"] is False
+    assert result["passed"] is False
+
+
+def test_route_doctor_reports_missing_hosted_credentials(tmp_path, monkeypatch):
+    _healthy_dependencies(monkeypatch)
+    monkeypatch.setattr(video_use, "_has_api_key", lambda: False)
+    monkeypatch.setattr(
+        video_use.shutil,
+        "disk_usage",
+        lambda path: SimpleNamespace(total=100, used=0, free=80 * 1024 ** 3),
+    )
+
+    report, healthy = video_use.doctor(route="scribe", project_dir=tmp_path)
+
+    assert not healthy
+    assert report["route_ready"] is False
+    assert report["route_issues"] == ["ElevenLabs API key is not configured"]

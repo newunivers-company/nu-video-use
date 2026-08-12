@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "release": "0.3.0",
+  "generated_on": "2026-08-12",
+  "claims": [
+    "90-clip JA/KO/ZH release quality profile",
+    "three-run ASR stability release profile",
+    "multilingual quality-route project E2E",
+    "immutable snapshot restore readiness",
+    "interrupted archive forensic preservation"
+  ],
+  "experiments": [
+    {
+      "experiment_id": "asr-quality-expansion-90-recovered-final-20260812",
+      "tree_sha256": "ce96713750ade02f449777a8465123ac2a2697cf21d87963693be4b72a6096e7"
+    },
+    {
+      "experiment_id": "asr-quality-expansion-stability-recovery-run-2-20260812",
+      "tree_sha256": "152e901ca4a074469b8d951ccbb5f4bc1cc0dc8517614d5a9967374ba839c85a"
+    },
+    {
+      "experiment_id": "asr-quality-expansion-stability-recovery-run-3-20260812",
+      "tree_sha256": "e81ce8a40b344f3758712d5be0e5cee16959c2c02d132776564aeb1e3ba482df"
+    },
+    {
+      "experiment_id": "multilingual-quality-project-e2e-20260812",
+      "tree_sha256": "2d34a48ae620c35a7a8f3fc13545958d2076bb1f929359d11ea964996b77b4bc"
+    },
+    {
+      "experiment_id": "restore-drill-multilingual-quality-20260812",
+      "tree_sha256": "eab64cf35855441888040d586e09b33f466107322bc132605bd306ee8d0953e8"
+    },
+    {
+      "experiment_id": "asr-quality-expansion-90-final-interrupted-incident-20260812",
+      "tree_sha256": "dac31edca61c015f6bfeaf88a8fab4e9f73540d15c9f3ae434f9b5cd21db4695"
+    }
+  ]
+}

@@ -7,6 +7,18 @@ from pathlib import Path
 from typing import Any
 
 
+class DataPolicyError(RuntimeError):
+    """A project policy explicitly refused the requested processing route."""
+
+
+def resolve_data_policy_path(explicit: Path | None, edit_dir: Path) -> Path | None:
+    """Return an explicit policy or the conventional project policy, if present."""
+    if explicit is not None:
+        return explicit.expanduser().resolve()
+    inferred = edit_dir.expanduser().resolve().parent / "dataset-policy.json"
+    return inferred if inferred.is_file() else None
+
+
 def validate_data_policy(path: Path, *, engine: str) -> dict[str, Any]:
     issues: list[dict[str, str]] = []
     try:
@@ -55,3 +67,14 @@ def validate_data_policy(path: Path, *, engine: str) -> dict[str, Any]:
         "policy": payload,
         "issues": issues,
     }
+
+
+def require_data_policy(path: Path | None, *, engine: str) -> dict[str, Any] | None:
+    """Validate a discovered policy and raise before any media is processed."""
+    if path is None:
+        return None
+    report = validate_data_policy(path, engine=engine)
+    if not report["passed"]:
+        messages = "; ".join(issue["message"] for issue in report["issues"])
+        raise DataPolicyError(messages)
+    return report

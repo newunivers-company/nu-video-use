@@ -5,6 +5,7 @@ import sys
 
 import asr_local
 import pytest
+import transcribe
 import transcribe_batch
 
 
@@ -119,6 +120,54 @@ def test_hosted_batch_with_explicit_language_does_not_enter_auto_route(
 
     assert len(calls) == 1
     assert calls[0]["language"] == "ko"
+
+
+def test_direct_batch_honors_inferred_local_only_policy(monkeypatch, tmp_path):
+    (tmp_path / "take.wav").write_bytes(b"audio")
+    (tmp_path / "dataset-policy.json").write_text(json.dumps({
+        "version": 1,
+        "rights_confirmed": True,
+        "consent_status": "confirmed",
+        "external_processing": "local_only",
+        "retention": "retain for regression testing",
+    }), encoding="utf-8")
+    monkeypatch.setattr(
+        transcribe_batch,
+        "load_api_key",
+        lambda: (_ for _ in ()).throw(AssertionError("API key must not be loaded")),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["transcribe_batch.py", str(tmp_path), "--engine", "scribe"],
+    )
+
+    with pytest.raises(SystemExit, match="data policy failed"):
+        transcribe_batch.main()
+    assert not (tmp_path / "edit" / "transcripts").exists()
+
+
+def test_direct_single_transcribe_honors_inferred_local_only_policy(
+    monkeypatch, tmp_path
+):
+    source = tmp_path / "take.wav"
+    source.write_bytes(b"audio")
+    (tmp_path / "dataset-policy.json").write_text(json.dumps({
+        "version": 1,
+        "rights_confirmed": True,
+        "consent_status": "confirmed",
+        "external_processing": "local_only",
+        "retention": "retain for regression testing",
+    }), encoding="utf-8")
+    monkeypatch.setattr(
+        transcribe,
+        "load_api_key",
+        lambda: (_ for _ in ()).throw(AssertionError("API key must not be loaded")),
+    )
+    monkeypatch.setattr(sys, "argv", ["transcribe.py", str(source)])
+
+    with pytest.raises(SystemExit, match="data policy failed"):
+        transcribe.main()
 
 
 def test_local_auto_route_detects_each_source_before_publishing(monkeypatch, tmp_path):

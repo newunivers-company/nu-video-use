@@ -124,6 +124,26 @@ def test_audit_and_restore_round_trip(tmp_path):
         experiment.restore_experiment(snapshot, destination)
 
 
+def test_audit_rejects_interrupted_staging_even_without_latest(tmp_path):
+    nas_root = tmp_path / "nas"
+    staging = nas_root / "interrupted/snapshots/.staging-injected"
+    staging.mkdir(parents=True)
+    (staging / "partial.bin").write_bytes(b"partial")
+
+    report, passed = experiment.audit_archives(
+        nas_root,
+        mount_root=None,
+        pending_root=tmp_path / "pending",
+        verify_payloads=True,
+    )
+
+    assert passed is False
+    assert {issue["code"] for issue in report["issues"]} == {
+        "stale_staging",
+        "missing_latest",
+    }
+
+
 def test_command_redaction_keeps_model_but_removes_secrets():
     assert experiment.redact_command(
         ["probe", "--model", "qwen3", "--api-key", "secret", "--token=value"]

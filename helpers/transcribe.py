@@ -43,6 +43,15 @@ except ImportError:
     )
 
 try:
+    from data_policy import DataPolicyError, require_data_policy, resolve_data_policy_path
+except ImportError:
+    from helpers.data_policy import (
+        DataPolicyError,
+        require_data_policy,
+        resolve_data_policy_path,
+    )
+
+try:
     from credentials import load_env_value
 except ImportError:
     from helpers.credentials import load_env_value
@@ -292,6 +301,12 @@ def main() -> None:
         help="Edit output directory (default: <video_parent>/edit)",
     )
     ap.add_argument(
+        "--policy",
+        type=Path,
+        default=None,
+        help="dataset-policy.json; inferred from the project root when present",
+    )
+    ap.add_argument(
         "--language",
         type=str,
         default=None,
@@ -315,6 +330,11 @@ def main() -> None:
         sys.exit(f"video not found: {video}")
 
     edit_dir = (args.edit_dir or (video.parent / "edit")).resolve()
+    policy_path = resolve_data_policy_path(args.policy, edit_dir)
+    try:
+        require_data_policy(policy_path, engine="scribe")
+    except DataPolicyError as exc:
+        sys.exit(f"data policy failed: {exc}")
     api_key = load_api_key()
 
     transcribe_one(

@@ -79,10 +79,12 @@ auto-route flag in the Scribe CLI path; this is fixed and regression-tested.
 | Hosted KO + Qwen alignment | 4.50% | 40.00% | 3.58% | 1.85% | 8.08% | Fail |
 | Source-grounded orthographic alternatives | **2.70%** | **22.78%** | **3.58%** | **1.49%** | **3.00%** | **Pass** |
 
-The final strict thresholds were mean CER 15%, per-clip CER 25%, per-language
-CER 20%, and per-condition CER 25%. Signal gates required at least 30 review
-gaps, three auto-qualified gaps, positive onset/gap contrast, 20% speech
-coverage, and complete language/condition provenance.
+The hardened release thresholds are mean CER 5%, worst-clip CER 23%, P95 clip
+CER 15%, and per-language/per-condition means of 8%. Every one of the 18
+language-condition strata must contain five scored clips, at least one gap, and
+at least one auto-qualified gap, with stratum CER at most 15%. Signal gates
+require 280 gaps, 80 auto-qualified gaps, at least 8dB mean gap contrast, 0.5dB
+onset contrast, 65% speech coverage, and verified reference provenance.
 
 ## Final condition results
 
@@ -93,12 +95,15 @@ coverage, and complete language/condition provenance.
 | Mandarin Chinese | 2.02% | 4.68% | 0.71% | 3.57% | 4.12% | 2.92% |
 | All languages | 2.02% | 2.57% | 1.34% | 4.30% | 2.49% | 3.44% |
 
-The worst remaining clip is Japanese overlap speech at 22.78%, within the 25%
+The worst remaining clip is Japanese overlap speech at 22.78%, within the 23%
 limit. Aggregate onset contrast was 1.367dB, gap contrast 16.37dB, speech
 coverage 76.2%, and repetition 2.2%. There were 3,690 aligned words, 349 gaps,
 114 auto gaps, and 235 review gaps. A few single-utterance clips legitimately
 contained no internal 300ms gap; the corpus-level editability signal remained
-strong.
+strong. Because natural reference sentences can themselves repeat trigrams,
+the hallucination gate measures repetition added beyond the best matching
+verified reference. Mean excess repetition was 0.2% and the worst clip was
+4.6%, below the 10% limit.
 
 The SNR rows use different utterances and different environmental recordings,
 so they are not a controlled dose-response curve. They should not be used to
@@ -114,20 +119,20 @@ strict subset gates passed.
 
 | Metric | Baseline | Run 2 | Run 3 |
 |---|---:|---:|---:|
-| Mean CER | 7.80% | 7.60% | 7.30% |
-| Worst clip CER | 22.78% | 21.52% | 20.25% |
+| Mean CER | 7.80% | 7.50% | 7.70% |
+| Worst clip CER | 22.78% | 21.52% | 22.78% |
 | Total gaps | 75 | 75 | 75 |
 | Auto gaps | 27 | 27 | 27 |
-| Route wall time | 101.1s | 44.2s | 48.0s |
+| Hosted request time sum | 27.46s | 29.63s | 25.15s |
 
-Thirteen of 18 clips (72.22%) had identical normalized lexical text across all
-three calls. Mean CER varied by only 0.5 percentage points, and the largest
+Fourteen of 18 clips (77.78%) had identical normalized lexical text across all
+three calls. Mean CER varied by only 0.3 percentage points, and the largest
 single-clip range was 3.63 points. All 18 clips had identical review/automatic
 gap topology, so cut-topology stability was 100%. The executable stability gate
-requires at least 70% exact lexical stability, 100% cut stability, at most a
-1-point mean-CER range, and at most a 5-point per-clip range; it passed.
+requires at least 75% exact lexical stability, 100% cut stability, at most a
+0.5-point mean-CER range, and at most a 4-point per-clip range; it passed.
 
-Exact caption wording is still nondeterministic for 27.78% of this deliberately
+Exact caption wording is still nondeterministic for 22.22% of this deliberately
 hard subset. Production should therefore retain the accepted transcript cache
 instead of re-calling Hosted ASR after editorial approval. Cut decisions were
 stable despite the lexical variations.
@@ -149,14 +154,14 @@ responses. `actual_cost` therefore remains `null` with status
 
 ## Implementation validation
 
-The complete release gate passed 313 non-E2E tests and 62 real-FFmpeg E2E
-tests, with 57.10% coverage against a 51% floor. After the two reusable quality
-commands were exposed through the public CLI, a second clean-wheel gate rebuilt
-the package, re-ran all 313 non-E2E tests, imported both modules from the
-installed wheel, and executed `asr-quality-expansion --help` and
-`asr-stability --help`. That supplemental gate also passed. The final wheel is
-171,540 bytes with SHA-256
-`e0e5cb6ccdfbd646215fdaceb1bcf29ca0c73991b4a39e0a6eaca4d58da65103`.
+The hardened suite passed 336 non-E2E tests and 62 real-FFmpeg E2E tests. Fast
+branch coverage was 57.66% against a 57% floor; the combined 398-test execution
+reached 66% against a 65% release floor. The clean-wheel gate imports the new
+quality, stability, policy, and release-evidence modules and exercises their
+public help entry points. Release builds are run twice with a commit-derived
+timestamp; both wheel and normalized sdist must be byte-identical. Exact
+artifact size and SHA-256 values are generated in `dist/release-manifest.json`
+rather than copied into this time-sensitive report.
 
 ## Acceptance and remaining risk
 
@@ -164,10 +169,17 @@ The expanded quality route is accepted for production-quality JA/ZH/KO text
 and cut generation. The strict full-corpus gate and the three-run stability
 gate both pass. Remaining operator review should prioritize the Japanese
 overlap clip, long-pause clips above 14% CER, and low-SNR material with no
-automatic gap. The 72.22% exact-text repeatability result also makes transcript
+automatic gap. The 77.78% exact-text repeatability result also makes transcript
 pinning part of the production contract, even though cut topology was fully
 stable.
 
-All complete, failed, and stability experiment directories are retained as
-immutable SHA-256-verified NAS snapshots below
-`/mnt/newunivers-sdb/nu-video-use/experiments`.
+The interrupted final archive was recovered from the last complete verified
+snapshot plus all 90 provider checkpoints and aligned outputs in its partial
+staging. Its corpus reference was rebuilt from the pinned FLEURS TSV metadata,
+then the release profile was rerun. The complete recovered evidence and two new
+fresh stability runs are retained as immutable, SHA-256-verified NAS snapshots.
+The original 315-file partial staging was separately preserved as a forensic
+snapshot before removal. The archive audit now reports 19 experiments, zero
+pending items, and zero issues under
+`/mnt/newunivers-sdb/nu-video-use/experiments`; exact required tree identities
+live in `datasets/release-evidence.json`.

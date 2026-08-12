@@ -44,6 +44,7 @@ COMMANDS = {
     "validate": "validate_edl.py",
     "render": "render.py",
     "release-check": "release_check.py",
+    "release-evidence": "release_evidence.py",
     "verify": "verify.py",
     "timeline": "timeline_view.py",
     "grade": "grade.py",
@@ -108,18 +109,57 @@ def _ffmpeg_capabilities() -> dict[str, bool]:
 
 def _deep_asr_probe(python: Path, modules: list[str]) -> dict:
     if not python.is_file():
-        return {"available": False, "passed": None, "detail": "not installed"}
+        return {
+            "available": False,
+            "import_ok": None,
+            "cuda_available": None,
+            "passed": None,
+            "detail": "not installed",
+        }
     imports = "; ".join(f"import {module}" for module in modules)
-    code = f"{imports}; import torch; print(torch.__version__, torch.cuda.is_available())"
+    code = (
+        f"{imports}; import json, torch; "
+        "print(json.dumps({'torch': torch.__version__, "
+        "'cuda_available': bool(torch.cuda.is_available())}))"
+    )
     output = _command_text([str(python), "-c", code], timeout=30)
+    if output is None:
+        return {
+            "available": True,
+            "import_ok": False,
+            "cuda_available": None,
+            "passed": False,
+            "detail": "import/CUDA probe failed",
+        }
+    try:
+        payload = json.loads(output.strip().splitlines()[-1])
+        cuda_available = payload.get("cuda_available") is True
+        torch_version = str(payload["torch"])
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return {
+            "available": True,
+            "import_ok": False,
+            "cuda_available": None,
+            "passed": False,
+            "detail": "probe returned invalid JSON",
+        }
     return {
         "available": True,
-        "passed": output is not None,
-        "detail": output.strip().splitlines()[-1] if output else "import/CUDA probe failed",
+        "import_ok": True,
+        "cuda_available": cuda_available,
+        "passed": cuda_available,
+        "detail": f"torch={torch_version} cuda_available={cuda_available}",
     }
 
 
-def doctor(*, deep: bool = False, project_dir: Path | None = None) -> tuple[dict, bool]:
+def doctor(
+    *,
+    deep: bool = False,
+    project_dir: Path | None = None,
+    route: str | None = None,
+) -> tuple[dict, bool]:
+    if route in {"local", "quality", "whisperx", "qwen3"}:
+        deep = True
     required_commands = {name: _tool_version(name) for name in ("ffmpeg", "ffprobe")}
     required_packages = {
         name: importlib.util.find_spec(module) is not None
@@ -166,11 +206,31 @@ def doctor(*, deep: bool = False, project_dir: Path | None = None) -> tuple[dict
             "qwen": _deep_asr_probe(qwen, ["transformers", "speechbrain"]),
         }
 
+    has_api_key = _has_api_key()
+    route_issues: list[str] = []
+    if route in {"scribe", "quality"} and not has_api_key:
+        route_issues.append("ElevenLabs API key is not configured")
+    route_engines = {
+        "local": ("whisperx", "qwen"),
+        "quality": ("whisperx", "qwen"),
+        "whisperx": ("whisperx",),
+        "qwen3": ("qwen",),
+    }.get(route, ())
+    for engine in route_engines:
+        item = deep_asr[engine] if deep_asr is not None else None
+        if item is None or not item.get("available"):
+            route_issues.append(f"{engine} environment is not installed")
+        elif not item.get("import_ok"):
+            route_issues.append(f"{engine} imports failed")
+        elif not item.get("cuda_available"):
+            route_issues.append(f"{engine} CUDA is unavailable")
+    route_ready = None if route is None else not route_issues
+
     report = {
         "python": sys.version.split()[0],
         "required_commands": required_commands,
         "required_packages": required_packages,
-        "elevenlabs_key": "configured" if _has_api_key() else "not configured (local ASR still works)",
+        "elevenlabs_key": "configured" if has_api_key else "not configured (local ASR still works)",
         "local_asr": {
             "whisperx_python": str(whisperx) if whisperx.is_file() else None,
             "qwen_python": str(qwen) if qwen.is_file() else None,
@@ -179,6 +239,9 @@ def doctor(*, deep: bool = False, project_dir: Path | None = None) -> tuple[dict
         "storage": disk_report,
         "deep": deep,
         "deep_local_asr": deep_asr,
+        "route": route,
+        "route_ready": route_ready,
+        "route_issues": route_issues,
         "optional_commands": optional_commands,
     }
     deep_failures = (
@@ -192,6 +255,7 @@ def doctor(*, deep: bool = False, project_dir: Path | None = None) -> tuple[dict
         and all(capabilities.values())
         and disk_report["passed"]
         and not deep_failures
+        and route_ready is not False
     )
     return report, healthy
 
@@ -217,6 +281,10 @@ def _print_doctor(report: dict, healthy: bool) -> None:
         for name, value in report["deep_local_asr"].items():
             status = "OK" if value["passed"] else ("SKIP" if not value["available"] else "FAIL")
             print(f"  deep {name}: {status} — {value['detail']}")
+    if report.get("route"):
+        print(f"  route {report['route']}: {'READY' if report['route_ready'] else 'NOT READY'}")
+        for issue in report["route_issues"]:
+            print(f"    - {issue}")
 
 
 def _usage() -> str:
@@ -249,9 +317,17 @@ def main() -> None:
         doctor_parser.add_argument("--json", action="store_true")
         doctor_parser.add_argument("--deep", action="store_true")
         doctor_parser.add_argument("--project-dir", type=Path, default=None)
+        doctor_parser.add_argument(
+            "--route",
+            choices=["scribe", "local", "quality", "whisperx", "qwen3"],
+            default=None,
+        )
         doctor_args = doctor_parser.parse_args(args)
         report, healthy = doctor(
-            deep=doctor_args.deep, project_dir=doctor_args.project_dir)
+            deep=doctor_args.deep,
+            project_dir=doctor_args.project_dir,
+            route=doctor_args.route,
+        )
         if doctor_args.json:
             print(json.dumps({**report, "passed": healthy}, ensure_ascii=False, indent=2))
         else:

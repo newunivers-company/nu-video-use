@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import subprocess
 import sys
@@ -68,6 +69,45 @@ REFERENCE_CONDITIONS = {
     "clean", "noise", "music", "multi_speaker", "long_pause", "overlap_speech",
 }
 VERIFIED_REFERENCE_KINDS = {"human_ground_truth", "validated_corpus_ground_truth"}
+
+QUALITY_PROFILES = {
+    "standard": {
+        "max_cer": 0.15,
+        "max_clip_cer": 0.25,
+        "max_language_cer": 0.20,
+        "max_condition_cer": 0.25,
+        "max_p95_clip_cer": None,
+        "max_stratum_cer": None,
+        "max_repetition": 0.25,
+        "min_scored": 1,
+        "min_gap_db": 1.0,
+        "min_gaps_total": 1,
+        "min_auto_gaps_total": 1,
+        "min_onset_db": 0.0,
+        "min_coverage": 0.20,
+        "min_stratum_scored": None,
+        "min_gaps_per_stratum": None,
+        "min_auto_gaps_per_stratum": None,
+    },
+    "release": {
+        "max_cer": 0.05,
+        "max_clip_cer": 0.23,
+        "max_language_cer": 0.08,
+        "max_condition_cer": 0.08,
+        "max_p95_clip_cer": 0.15,
+        "max_stratum_cer": 0.15,
+        "max_repetition": 0.10,
+        "min_scored": 90,
+        "min_gap_db": 8.0,
+        "min_gaps_total": 280,
+        "min_auto_gaps_total": 80,
+        "min_onset_db": 0.5,
+        "min_coverage": 0.65,
+        "min_stratum_scored": 5,
+        "min_gaps_per_stratum": 1,
+        "min_auto_gaps_per_stratum": 1,
+    },
+}
 REVIEW_GAP_MIN_S = 0.30
 AUTO_GAP_MIN_S = 0.50
 AUTO_GAP_MIN_CONTRAST_DB = 6.0
@@ -629,6 +669,14 @@ def evaluate(transcripts: Path, media: Path,
                 reference_entry["text"],
                 alternatives,
             )
+            reference_variants = [reference_entry["text"], *alternatives]
+            reference_repetition = m_repetition(
+                reference_variants[row["cer_reference_variant"]]
+            )
+            row["reference_repetition"] = reference_repetition
+            row["repetition_excess"] = round(
+                max(0.0, row["repetition"] - reference_repetition), 3
+            )
             row["n_reference_variants"] = 1 + len(alternatives)
             row["ref_confidence"] = reference_entry.get("confidence")
             row["reference_language"] = reference_entry.get("language")
@@ -645,6 +693,7 @@ def summarize(rows: list[dict]) -> dict:
     scored = [r for r in rows if r.get("cer") is not None]
     language_cer: dict[str, list[float]] = {}
     condition_cer: dict[str, list[float]] = {}
+    strata: dict[str, dict[str, float | int]] = {}
     for row in scored:
         language = canonical_language_code(row.get("reference_language"))
         if language:
@@ -654,7 +703,24 @@ def summarize(rows: list[dict]) -> dict:
             for condition in conditions:
                 if isinstance(condition, str):
                     condition_cer.setdefault(condition, []).append(float(row["cer"]))
+                    if language:
+                        key = f"{language}/{condition}"
+                        item = strata.setdefault(key, {
+                            "n_scored": 0,
+                            "cer_total": 0.0,
+                            "n_gaps": 0,
+                            "n_auto_gaps": 0,
+                        })
+                        item["n_scored"] += 1
+                        item["cer_total"] += float(row["cer"])
+                        item["n_gaps"] += int(row.get("n_gaps", 0))
+                        item["n_auto_gaps"] += int(row.get("n_auto_gaps", 0))
     worst = max(scored, key=lambda row: float(row["cer"]), default=None)
+    sorted_cers = sorted(float(row["cer"]) for row in scored)
+    p95_cer = (
+        sorted_cers[max(0, math.ceil(len(sorted_cers) * 0.95) - 1)]
+        if sorted_cers else None
+    )
     return {
         "n_clips": len(rows),
         "n_words": sum(r["n_words"] for r in rows),
@@ -666,9 +732,11 @@ def summarize(rows: list[dict]) -> dict:
         "vad_active_ratio": avg("vad_active_ratio"),
         "coverage": avg("coverage"),
         "repetition": avg("repetition"),
+        "repetition_excess": avg("repetition_excess"),
         "cer": avg("cer"),
         "max_clip_cer": float(worst["cer"]) if worst is not None else None,
         "max_clip_cer_clip": worst.get("clip") if worst is not None else None,
+        "p95_clip_cer": p95_cer,
         "cer_by_language": {
             language: round(sum(values) / len(values), 4)
             for language, values in sorted(language_cer.items())
@@ -676,6 +744,15 @@ def summarize(rows: list[dict]) -> dict:
         "cer_by_condition": {
             condition: round(sum(values) / len(values), 4)
             for condition, values in sorted(condition_cer.items())
+        },
+        "language_condition_strata": {
+            key: {
+                "n_scored": int(item["n_scored"]),
+                "cer": round(float(item["cer_total"]) / int(item["n_scored"]), 4),
+                "n_gaps": int(item["n_gaps"]),
+                "n_auto_gaps": int(item["n_auto_gaps"]),
+            }
+            for key, item in sorted(strata.items())
         },
         "n_scored": len(scored),
     }
@@ -700,6 +777,8 @@ def quality_gate(
     max_clip_cer: float | None = 0.25,
     max_language_cer: float | None = 0.20,
     max_condition_cer: float | None = 0.25,
+    max_p95_clip_cer: float | None = None,
+    max_stratum_cer: float | None = None,
     max_repetition: float = 0.25,
     min_scored: int = 1,
     require_human_ground_truth: bool = False,
@@ -709,6 +788,9 @@ def quality_gate(
     min_auto_gaps_total: int | None = None,
     min_onset_db: float | None = None,
     min_coverage: float | None = None,
+    min_stratum_scored: int | None = None,
+    min_gaps_per_stratum: int | None = None,
+    min_auto_gaps_per_stratum: int | None = None,
     reference_issues: list[str] | None = None,
     required_languages: tuple[str, ...] = (),
     required_conditions: tuple[str, ...] = (),
@@ -744,10 +826,62 @@ def quality_gate(
                     f"condition {condition} mean CER {value:.1%} exceeds "
                     f"{max_condition_cer:.1%}"
                 )
-    worst_repetition = max((row.get("repetition", 0.0) for row in rows), default=0.0)
+    if (
+        max_p95_clip_cer is not None
+        and summary["p95_clip_cer"] is not None
+        and summary["p95_clip_cer"] > max_p95_clip_cer
+    ):
+        issues.append(
+            f"P95 clip CER {summary['p95_clip_cer']:.1%} exceeds "
+            f"{max_p95_clip_cer:.1%}"
+        )
+    expected_strata = {
+        f"{language}/{condition}"
+        for language in required_languages
+        for condition in required_conditions
+    }
+    observed_strata = summary["language_condition_strata"]
+    for key in sorted(expected_strata or observed_strata.keys()):
+        item = observed_strata.get(key)
+        if item is None:
+            issues.append(f"required language-condition stratum is missing: {key}")
+            continue
+        if min_stratum_scored is not None and item["n_scored"] < min_stratum_scored:
+            issues.append(
+                f"stratum {key} has {item['n_scored']} scored clip(s); "
+                f"need at least {min_stratum_scored}"
+            )
+        if max_stratum_cer is not None and item["cer"] > max_stratum_cer:
+            issues.append(
+                f"stratum {key} mean CER {item['cer']:.1%} exceeds "
+                f"{max_stratum_cer:.1%}"
+            )
+        if min_gaps_per_stratum is not None and item["n_gaps"] < min_gaps_per_stratum:
+            issues.append(
+                f"stratum {key} has {item['n_gaps']} gap(s); "
+                f"need at least {min_gaps_per_stratum}"
+            )
+        if (
+            min_auto_gaps_per_stratum is not None
+            and item["n_auto_gaps"] < min_auto_gaps_per_stratum
+        ):
+            issues.append(
+                f"stratum {key} has {item['n_auto_gaps']} auto gap(s); "
+                f"need at least {min_auto_gaps_per_stratum}"
+            )
+    # Natural repeated phrases in the verified reference are not hallucinations.
+    # For unscored/legacy rows, retain the historical raw-repetition behavior.
+    worst_raw_repetition = max(
+        (row.get("repetition", 0.0) for row in rows), default=0.0
+    )
+    worst_repetition = max(
+        (row.get("repetition_excess", row.get("repetition", 0.0)) for row in rows),
+        default=0.0,
+    )
     if worst_repetition > max_repetition:
         issues.append(
-            f"worst repetition {worst_repetition:.3f} exceeds {max_repetition:.3f}"
+            f"worst excess repetition {worst_repetition:.3f} exceeds "
+            f"{max_repetition:.3f}"
         )
     for key, threshold, label in (
         ("gap_db", min_gap_db, "mean gap contrast"),
@@ -807,6 +941,8 @@ def quality_gate(
             "max_clip_cer": max_clip_cer,
             "max_language_cer": max_language_cer,
             "max_condition_cer": max_condition_cer,
+            "max_p95_clip_cer": max_p95_clip_cer,
+            "max_stratum_cer": max_stratum_cer,
             "max_repetition": max_repetition,
             "min_scored": min_scored,
             "require_human_ground_truth": require_human_ground_truth,
@@ -816,11 +952,16 @@ def quality_gate(
             "min_auto_gaps_total": min_auto_gaps_total,
             "min_onset_db": min_onset_db,
             "min_coverage": min_coverage,
+            "min_stratum_scored": min_stratum_scored,
+            "min_gaps_per_stratum": min_gaps_per_stratum,
+            "min_auto_gaps_per_stratum": min_auto_gaps_per_stratum,
             "required_languages": list(required_languages),
             "required_conditions": list(required_conditions),
         },
         "reference_kind": reference_kind,
         "worst_repetition": worst_repetition,
+        "worst_raw_repetition": worst_raw_repetition,
+        "repetition_metric": "hypothesis_minus_best_reference",
     }
 
 
@@ -831,27 +972,38 @@ def main() -> None:
     ap.add_argument("--reference", type=Path, default=None)
     ap.add_argument("--json", type=Path, default=None)
     ap.add_argument("--gate", action="store_true", help="Exit non-zero when regression thresholds fail")
-    ap.add_argument("--max-cer", type=float, default=0.15)
+    ap.add_argument(
+        "--profile",
+        choices=sorted(QUALITY_PROFILES),
+        default="standard",
+        help="Named threshold set; explicit threshold flags override profile values",
+    )
+    ap.add_argument("--max-cer", type=float, default=None)
     ap.add_argument(
         "--max-clip-cer",
         type=float,
-        default=0.25,
-        help="Fail when any scored clip exceeds this CER (default: 0.25)",
+        default=None,
+        help="Fail when any scored clip exceeds this CER",
     )
     ap.add_argument(
         "--max-language-cer",
         type=float,
-        default=0.20,
-        help="Fail when a reference language's mean CER exceeds this value (default: 0.20)",
+        default=None,
+        help="Fail when a reference language's mean CER exceeds this value",
     )
     ap.add_argument(
         "--max-condition-cer",
         type=float,
-        default=0.25,
-        help="Fail when a recording condition's mean CER exceeds this value (default: 0.25)",
+        default=None,
+        help="Fail when a recording condition's mean CER exceeds this value",
     )
-    ap.add_argument("--max-repetition", type=float, default=0.25)
-    ap.add_argument("--min-scored", type=int, default=1)
+    ap.add_argument("--max-p95-clip-cer", type=float, default=None)
+    ap.add_argument("--max-stratum-cer", type=float, default=None)
+    ap.add_argument("--max-repetition", type=float, default=None)
+    ap.add_argument("--min-scored", type=int, default=None)
+    ap.add_argument("--min-stratum-scored", type=int, default=None)
+    ap.add_argument("--min-gaps-per-stratum", type=int, default=None)
+    ap.add_argument("--min-auto-gaps-per-stratum", type=int, default=None)
     ap.add_argument("--require-human-ground-truth", action="store_true")
     ap.add_argument(
         "--require-verified-ground-truth",
@@ -861,19 +1013,19 @@ def main() -> None:
             "validated public corpus reference; model consensus never qualifies"
         ),
     )
-    ap.add_argument("--min-gap-db", type=float, default=1.0)
-    ap.add_argument("--min-gaps-total", type=int, default=1)
+    ap.add_argument("--min-gap-db", type=float, default=None)
+    ap.add_argument("--min-gaps-total", type=int, default=None)
     ap.add_argument(
         "--min-auto-gaps-total",
         type=int,
-        default=1,
+        default=None,
         help=(
             "Require gaps that individually satisfy >=500ms, >=6dB contrast, "
             "and >=3dB right-onset thresholds"
         ),
     )
-    ap.add_argument("--min-onset-db", type=float, default=0.0)
-    ap.add_argument("--min-coverage", type=float, default=0.20)
+    ap.add_argument("--min-onset-db", type=float, default=None)
+    ap.add_argument("--min-coverage", type=float, default=None)
     ap.add_argument(
         "--require-languages",
         default="",
@@ -888,6 +1040,18 @@ def main() -> None:
         ),
     )
     args = ap.parse_args()
+
+    for name, value in QUALITY_PROFILES[args.profile].items():
+        if getattr(args, name) is None:
+            setattr(args, name, value)
+    if args.profile == "release":
+        args.require_verified_ground_truth = True
+        if not args.require_languages:
+            args.require_languages = "ja,ko,zh"
+        if not args.require_conditions:
+            args.require_conditions = (
+                "clean,noise,music,multi_speaker,long_pause,overlap_speech"
+            )
 
     required_languages = tuple(sorted({
         canonical_language_code(value)
@@ -949,6 +1113,8 @@ def main() -> None:
         max_clip_cer=args.max_clip_cer,
         max_language_cer=args.max_language_cer,
         max_condition_cer=args.max_condition_cer,
+        max_p95_clip_cer=args.max_p95_clip_cer,
+        max_stratum_cer=args.max_stratum_cer,
         max_repetition=args.max_repetition,
         min_scored=args.min_scored,
         require_human_ground_truth=args.require_human_ground_truth,
@@ -958,6 +1124,9 @@ def main() -> None:
         min_auto_gaps_total=args.min_auto_gaps_total,
         min_onset_db=args.min_onset_db,
         min_coverage=args.min_coverage,
+        min_stratum_scored=args.min_stratum_scored,
+        min_gaps_per_stratum=args.min_gaps_per_stratum,
+        min_auto_gaps_per_stratum=args.min_auto_gaps_per_stratum,
         reference_issues=reference_issues,
         required_languages=required_languages,
         required_conditions=required_conditions,

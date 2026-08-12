@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import subprocess
+import tarfile
 
 import release_check
 import video_use
@@ -19,17 +21,21 @@ def test_default_plan_contains_every_release_gate():
         "compile",
         "static analysis",
         "unit/integration + coverage",
-        "ffmpeg e2e",
+        "ffmpeg e2e + coverage",
+        "aggregate coverage >=65%",
         "package build",
     ]
     assert checks[4].command[-3:] == ("check", "helpers", "tests")
     assert "--cov=helpers" in checks[5].command
+    assert checks[-1].command == ("/bin/uv", "build", "--clear")
 
 
 def test_fast_plan_can_skip_e2e_and_build():
     checks = release_check.base_checks("uv", "git", skip_e2e=True, skip_build=True)
     names = {check.name for check in checks}
     assert "ffmpeg e2e" not in names
+    assert "ffmpeg e2e + coverage" not in names
+    assert "aggregate coverage >=65%" not in names
     assert "package build" not in names
 
 
@@ -96,6 +102,67 @@ def test_artifacts_are_version_exact_and_hashed(tmp_path):
         "ba59926159d2aa256eb8739b8da7e2b574b960e1202c6d624cbe981cef996c91")
 
 
+def test_git_release_identity_uses_commit_and_timestamp(tmp_path):
+    def runner(command, **kwargs):
+        return subprocess.CompletedProcess(
+            command, 0, stdout="a" * 40 + "\n1786500000\n", stderr="")
+
+    assert release_check.git_release_identity(tmp_path, "git", runner=runner) == {
+        "git_commit": "a" * 40,
+        "source_date_epoch": 1786500000,
+    }
+
+
+def test_reproducibility_result_rejects_changed_hashes():
+    first = [{"path": "dist/a.whl", "size": 1, "sha256": "a" * 64}]
+    same = release_check.reproducibility_result(first, list(first))
+    changed = release_check.reproducibility_result(
+        first, [{"path": "dist/a.whl", "size": 1, "sha256": "b" * 64}])
+    assert same.passed
+    assert not changed.passed
+    assert changed.output is not None
+
+
+def test_sdist_normalization_removes_build_time_metadata(tmp_path):
+    first = tmp_path / "first.tar.gz"
+    second = tmp_path / "second.tar.gz"
+
+    for path, mtime in ((first, 100), (second, 200)):
+        payload = tmp_path / f"payload-{mtime}.txt"
+        payload.write_text("same content\n", encoding="utf-8")
+        with tarfile.open(path, "w:gz") as archive:
+            info = archive.gettarinfo(str(payload), arcname="pkg/payload.txt")
+            info.mtime = mtime
+            with payload.open("rb") as contents:
+                archive.addfile(info, contents)
+
+    release_check.normalize_sdist(first, 1786500000)
+    release_check.normalize_sdist(second, 1786500000)
+
+    assert release_check.artifact_sha256(first) == release_check.artifact_sha256(second)
+
+
+def test_release_manifest_binds_commit_lock_artifacts_and_checks(tmp_path):
+    (tmp_path / "dist").mkdir()
+    (tmp_path / "uv.lock").write_text("locked", encoding="utf-8")
+    result = release_check.CheckResult("unit", ["pytest"], 0, 1.25)
+    artifacts = [{"path": "dist/a.whl", "size": 1, "sha256": "a" * 64}]
+
+    path = release_check.write_release_manifest(
+        tmp_path,
+        version="1.2.3",
+        identity={"git_commit": "b" * 40, "source_date_epoch": 1786500000},
+        artifacts=artifacts,
+        results=[result],
+    )
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["version"] == "1.2.3"
+    assert payload["git_commit"] == "b" * 40
+    assert payload["artifacts"] == artifacts
+    assert payload["checks"] == [{"name": "unit", "passed": True, "duration_s": 1.25}]
+
+
 def test_clean_wheel_plan_checks_imports_and_all_public_entrypoints(tmp_path):
     wheel = tmp_path / "video_use-1.2.3-py3-none-any.whl"
     checks = release_check.wheel_checks("uv", wheel, "1.2.3", tmp_path / "venv")
@@ -112,6 +179,7 @@ def test_clean_wheel_plan_checks_imports_and_all_public_entrypoints(tmp_path):
         "wheel inventory CLI",
         "wheel project CLI",
         "wheel rebase CLI",
+        "wheel release evidence CLI",
         "wheel ASR dataset CLI",
         "wheel ASR quality expansion CLI",
         "wheel ASR regression CLI",

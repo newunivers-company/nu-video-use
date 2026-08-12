@@ -18,7 +18,7 @@ from typing import Any
 
 try:
     from artifacts import ProjectBusyError, exclusive_lock, publish_file, staging_directory
-    from data_policy import validate_data_policy
+    from data_policy import resolve_data_policy_path, validate_data_policy
     from transcribe_batch import find_videos
     from transcript_cache import atomic_write_json, source_fingerprint
 except ImportError:
@@ -28,7 +28,7 @@ except ImportError:
         publish_file,
         staging_directory,
     )
-    from helpers.data_policy import validate_data_policy
+    from helpers.data_policy import resolve_data_policy_path, validate_data_policy
     from helpers.transcribe_batch import find_videos
     from helpers.transcript_cache import atomic_write_json, source_fingerprint
 
@@ -426,10 +426,7 @@ def main() -> None:
     edit_dir = (args.edit_dir or (sources_dir / "edit")).resolve()
     edl = (args.edl or (edit_dir / "edl.json")).resolve()
     output = (args.output or (edit_dir / ("final.mp4" if args.mode == "final" else f"{args.mode}.mp4"))).resolve()
-    policy_path = args.policy
-    inferred_policy = edit_dir.parent / "dataset-policy.json"
-    if policy_path is None and inferred_policy.is_file():
-        policy_path = inferred_policy
+    policy_path = resolve_data_policy_path(args.policy, edit_dir)
     try:
         state = run_project(
             sources_dir=sources_dir,

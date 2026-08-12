@@ -56,3 +56,13 @@ def test_stability_analysis_compares_text_cer_and_telemetry(tmp_path):
     assert result["runs"][0]["telemetry"]["hosted_calls"] == 1
     assert result["runs"][0]["telemetry"]["timestamp_repairs"] == 1
     assert result["runs"][0]["telemetry"]["actual_cost"] is None
+
+
+def test_release_profile_is_stricter_than_standard():
+    standard = asr_stability.STABILITY_PROFILES["standard"]
+    release = asr_stability.STABILITY_PROFILES["release"]
+
+    assert release["min_text_stability"] > standard["min_text_stability"]
+    assert release["min_cut_stability"] == 1.0
+    assert release["max_mean_cer_range"] < standard["max_mean_cer_range"]
+    assert release["max_clip_cer_range"] < standard["max_clip_cer_range"]

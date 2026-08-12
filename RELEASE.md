@@ -10,11 +10,21 @@
 
 1. Update `CHANGELOG.md` and the version in `pyproject.toml`.
 2. Run `uv run video-use release-check`. It checks the lockfile, source
-   compilation, diff whitespace, Ruff, branch coverage, unit/integration tests,
-   real ffmpeg E2E renders, package build, and clean-wheel CLI/resources.
-3. Run `uv run video-use doctor --json` in the target operator environment.
-4. Merge through a reviewed pull request after the local release report passes.
-5. Tag the merge commit as `vX.Y.Z` and attach the changelog section to the
+   compilation, diff whitespace, Ruff, the 57% fast and 65% aggregate branch
+   coverage floors, unit/integration tests, real ffmpeg E2E renders, two
+   byte-identical package builds, and clean-wheel CLI/resources. Retain
+   `dist/release-manifest.json` as the artifact identity record.
+3. Run `uv run video-use release-evidence --json dist/release-evidence-report.json`
+   on the approved NAS. This re-hashes every archive and binds required evidence
+   IDs to exact tree hashes; any stale staging or pending archive fails release.
+4. Run `uv run video-use doctor --route <production-route> --json` in the target
+   operator environment. A local/quality route is not ready unless its imports
+   and CUDA probe pass; a hosted route is not ready without its credential.
+5. For ASR changes, run `asr-eval --profile release --gate` on the 90-clip
+   verified corpus and `asr-stability --profile release` on three independent
+   runs. Archive every passing or failing run.
+6. Merge through a reviewed pull request after the local release report passes.
+7. Tag the merge commit as `vX.Y.Z` and attach the changelog section to the
    release. Do not tag feature branches.
 
 Hosted Scribe and GPU ASR probes are opt-in release checks because they can

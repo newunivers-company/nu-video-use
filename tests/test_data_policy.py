@@ -44,3 +44,20 @@ def test_unconfirmed_rights_and_consent_fail(tmp_path):
     assert {issue["code"] for issue in report["issues"]} >= {
         "rights_unconfirmed", "consent_unconfirmed",
     }
+
+
+def test_policy_path_is_inferred_from_edit_directory_parent(tmp_path):
+    policy = _write(tmp_path)
+    edit_dir = tmp_path / "edit"
+    assert data_policy.resolve_data_policy_path(None, edit_dir) == policy
+    assert data_policy.resolve_data_policy_path(policy, edit_dir) == policy
+
+
+def test_require_policy_raises_before_hosted_processing(tmp_path):
+    policy = _write(tmp_path, external_processing="local_only")
+    try:
+        data_policy.require_data_policy(policy, engine="scribe")
+    except data_policy.DataPolicyError as exc:
+        assert "uploads audio" in str(exc)
+    else:
+        raise AssertionError("local_only policy did not block hosted processing")

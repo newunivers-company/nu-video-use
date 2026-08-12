@@ -81,6 +81,8 @@ Installation also provides a single command-line front door:
 
 ```bash
 video-use doctor
+video-use doctor --route scribe       # fail unless this exact route is ready
+video-use doctor --route quality      # hosted credential + both GPU environments
 video-use ingest 'https://example.com/video' --output-dir /path/to/videos/edit/downloads
 video-use inventory /path/to/videos --edit-dir /path/to/videos/edit
 video-use transcribe /path/to/videos --language ko
@@ -123,7 +125,10 @@ projects containing absolute paths.
 
 Copy `datasets/project-policy.example.json` to
 `<project>/dataset-policy.json` when rights, consent, retention, and hosted-ASR
-egress must be enforced. A `local_only` policy blocks the Scribe route.
+egress must be enforced. A `local_only` policy blocks the Scribe route. The
+policy is enforced by both `project run` and direct `transcribe`/
+`transcribe-one` entry points; direct commands infer it from the edit directory
+or accept `--policy /path/to/dataset-policy.json` explicitly.
 `--engine quality` is also a hosted-egress route: it detects each source with
 WhisperX, then uses Scribe lexical text with local Qwen forced alignment for
 Japanese, Mandarin Chinese, and Korean. Other detected languages remain on
@@ -144,10 +149,26 @@ safe subset.
 
 `video-use doctor --deep --project-dir /path/to/project` additionally checks
 the FFmpeg filters/encoders used by the renderer, free project storage, local
-ASR imports, and CUDA visibility. Multilingual ASR candidates can be
-release-gated against independently human-adjudicated references, including
-required recording conditions, using `video-use asr-regression`; see
-`datasets/asr/README.md`.
+ASR imports, and CUDA visibility. Use `--route scribe`, `--route local`, or
+`--route quality` for an actionable route-ready exit code: a present Python
+environment without CUDA is not considered ready. Multilingual ASR candidates
+can be release-gated against verified references using the stricter release
+profiles:
+
+```bash
+video-use asr-eval --profile release --gate \
+  --transcripts <dir> --media <dir> --reference <reference.json>
+video-use asr-stability --profile release \
+  --run baseline <report> <transcripts> \
+  --run run-2 <report> <transcripts> \
+  --run run-3 <report> <transcripts> --json <stability.json>
+```
+
+The quality profile requires 90 verified-reference clips, complete JA/KO/ZH ×
+six-condition strata, P95 and worst-clip bounds, and per-stratum editability.
+The stability profile requires at least 75% exact normalized text, 100% cut
+topology, at most 0.5 percentage points of mean-CER drift, and at most four
+points per clip. See `datasets/asr/README.md`.
 
 New transcript JSON normalizes provider language aliases to a stable primary
 code and records operational `_engine` metadata. Local runs retain immutable
@@ -204,10 +225,13 @@ run cannot be mistaken for fully archived. Retry and inspect the queue with:
 video-use experiment retry
 video-use archive-audit
 video-use archive-audit --verify
+video-use release-evidence --json /path/to/evidence-report.json
 ```
 
 `archive-audit --verify` re-hashes every NAS payload; the default metadata audit
-is faster. A restore refuses to overwrite an existing directory and verifies
+is faster. `release-evidence` additionally binds the required experiment IDs
+and tree hashes in `datasets/release-evidence.json` to that full audit. A
+restore refuses to overwrite an existing directory and verifies
 both the NAS snapshot and every restored file before publishing the result:
 
 ```bash
@@ -218,11 +242,18 @@ video-use restore-experiment <snapshot> /path/to/new-restore-directory
 
 ```bash
 uv sync --extra dev
-uv run pytest                  # everything, about 70s on the reference machine
+uv run pytest                  # everything
 uv run pytest -m "not e2e" --cov=helpers --cov-report=term
 uv run pytest -m e2e          # real ffmpeg renders, about 65s
 uv run video-use release-check # complete local release gate
 ```
+
+The fast unit/integration gate has a 57% branch-coverage floor. The release
+gate appends the real-FFmpeg E2E execution and requires at least 65% aggregate
+coverage. It builds twice under the commit timestamp, normalizes source-archive
+metadata, requires byte-identical wheel and sdist hashes, and writes
+`dist/release-manifest.json` with the commit, lockfile, checks, sizes, and
+artifact SHA-256 values.
 
 Clips are synthesized with ffmpeg's `lavfi` sources and transcripts are hand-built in Scribe's schema, so the suite never calls the ElevenLabs API or spends a credit. It covers the Hard Rules that fail silently — subtitle ordering, lossless concat, frame-exact MOV/PCM intermediates, CFR cadence across non-frame-aligned cuts, 30ms fades, overlay PTS shift, output-timeline SRT offsets and word-safe EDL ranges — plus transcript cache invalidation, fractional FPS, delivery streams, the output canvas, auto-grade bounds, and HDR tone mapping.
 

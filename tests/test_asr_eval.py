@@ -169,6 +169,28 @@ def test_repetition_ignores_very_short_text():
     assert ev.m_repetition("네") == 0.0
 
 
+def test_evaluate_subtracts_repetition_already_present_in_reference(
+    monkeypatch, tmp_path
+):
+    transcripts = tmp_path / "transcripts"
+    transcripts.mkdir()
+    repeated = "감사합니다 감사합니다 감사합니다 감사합니다"
+    (transcripts / "clip.json").write_text(
+        json.dumps({"text": repeated, "words": []}), encoding="utf-8"
+    )
+    reference = tmp_path / "reference.json"
+    reference.write_text(
+        json.dumps({"clips": {"clip": {"text": repeated}}}), encoding="utf-8"
+    )
+    monkeypatch.setattr(ev, "find_media", lambda *_: None)
+
+    [row] = ev.evaluate(transcripts, tmp_path, reference)
+
+    assert row["repetition"] > 0.5
+    assert row["reference_repetition"] == row["repetition"]
+    assert row["repetition_excess"] == 0.0
+
+
 # -------- 집계 ---------------------------------------------------------------
 
 
@@ -359,6 +381,73 @@ def test_quality_gate_rejects_bad_condition_hidden_by_other_conditions():
 
     assert not gate["passed"]
     assert any("condition overlap_speech mean CER" in issue for issue in gate["issues"])
+
+
+def test_summary_reports_p95_and_language_condition_strata():
+    rows = [
+        {
+            "clip": f"ko_noise_{index}",
+            "n_words": 10,
+            "repetition": 0.0,
+            "cer": cer,
+            "n_gaps": 2,
+            "n_auto_gaps": 1,
+            "reference_language": "ko",
+            "reference_conditions": ["noise"],
+        }
+        for index, cer in enumerate([0.01, 0.02, 0.03, 0.04, 0.20], 1)
+    ]
+
+    summary = ev.summarize(rows)
+
+    assert summary["p95_clip_cer"] == 0.20
+    assert summary["language_condition_strata"]["ko/noise"] == {
+        "n_scored": 5,
+        "cer": 0.06,
+        "n_gaps": 10,
+        "n_auto_gaps": 5,
+    }
+
+
+def test_quality_gate_enforces_complete_strata_and_tail_quality():
+    rows = [{
+        "clip": "ko_noise",
+        "n_words": 10,
+        "repetition": 0.0,
+        "cer": 0.18,
+        "n_gaps": 0,
+        "n_auto_gaps": 0,
+        "reference_language": "ko",
+        "reference_conditions": ["noise"],
+    }]
+
+    gate = ev.quality_gate(
+        rows,
+        {},
+        max_clip_cer=None,
+        max_p95_clip_cer=0.15,
+        max_stratum_cer=0.15,
+        min_stratum_scored=2,
+        min_gaps_per_stratum=1,
+        min_auto_gaps_per_stratum=1,
+        required_languages=("ja", "ko"),
+        required_conditions=("noise",),
+    )
+
+    assert not gate["passed"]
+    assert any("P95 clip CER" in issue for issue in gate["issues"])
+    assert any("required language-condition stratum is missing: ja/noise" in issue
+               for issue in gate["issues"])
+    assert any("stratum ko/noise mean CER" in issue for issue in gate["issues"])
+    assert any("stratum ko/noise has 0 auto gap" in issue for issue in gate["issues"])
+
+
+def test_release_quality_profile_has_material_regression_margin():
+    profile = ev.QUALITY_PROFILES["release"]
+    assert profile["max_cer"] == 0.05
+    assert profile["max_p95_clip_cer"] == 0.15
+    assert profile["min_scored"] == 90
+    assert profile["min_auto_gaps_total"] == 80
 
 
 def test_human_reference_validates_media_hash_and_provenance(tmp_path):

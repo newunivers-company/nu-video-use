@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 try:
+    from data_policy import DataPolicyError, require_data_policy, resolve_data_policy_path
     from transcribe import call_scribe, extract_audio, load_api_key, transcribe_one
     from transcript_cache import (
         assign_source_ids,
@@ -36,6 +37,11 @@ try:
         write_sources_manifest,
     )
 except ImportError:
+    from helpers.data_policy import (
+        DataPolicyError,
+        require_data_policy,
+        resolve_data_policy_path,
+    )
     from helpers.transcribe import call_scribe, extract_audio, load_api_key, transcribe_one
     from helpers.transcript_cache import (
         assign_source_ids,
@@ -148,6 +154,12 @@ def main() -> None:
         default=None,
         help="Edit output directory (default: <videos_dir>/edit)",
     )
+    ap.add_argument(
+        "--policy",
+        type=Path,
+        default=None,
+        help="dataset-policy.json; inferred from the project root when present",
+    )
     ap.add_argument("--workers", type=int, default=4, help="Parallel workers (default: 4)")
     ap.add_argument(
         "--no-recursive",
@@ -222,6 +234,11 @@ def main() -> None:
         sys.exit(f"not a directory: {videos_dir}")
 
     edit_dir = (args.edit_dir or (videos_dir / "edit")).resolve()
+    policy_path = resolve_data_policy_path(args.policy, edit_dir)
+    try:
+        require_data_policy(policy_path, engine=args.engine)
+    except DataPolicyError as exc:
+        sys.exit(f"data policy failed: {exc}")
     (edit_dir / "transcripts").mkdir(parents=True, exist_ok=True)
 
     videos = find_videos(

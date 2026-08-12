@@ -112,6 +112,28 @@ def test_archive_requires_the_configured_mount(tmp_path):
         )
 
 
+def test_copy_failure_removes_private_staging_directory(monkeypatch, tmp_path):
+    source = tmp_path / "run"
+    source.mkdir()
+    _write_source(source)
+    nas_root = tmp_path / "nas"
+
+    def fail_copy(*_args, **_kwargs):
+        raise OSError("injected copy interruption")
+
+    monkeypatch.setattr(archive_experiment.shutil, "copy2", fail_copy)
+
+    with pytest.raises(archive_experiment.ArchiveError, match="copy interruption"):
+        archive_experiment.archive_experiment(
+            source, nas_root, experiment_id="interrupted-copy", mount_root=None
+        )
+
+    snapshots = nas_root / "interrupted-copy/snapshots"
+    assert snapshots.is_dir()
+    assert list(snapshots.iterdir()) == []
+    assert not (nas_root / "interrupted-copy/latest.json").exists()
+
+
 def test_archive_command_is_exposed_by_unified_cli():
     assert video_use.COMMANDS["archive-experiment"] == "archive_experiment.py"
 

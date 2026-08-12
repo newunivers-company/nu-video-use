@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import copy
+import gzip
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from dataclasses import asdict, dataclass
@@ -81,9 +85,21 @@ def base_checks(
         ),
     ]
     if not skip_e2e:
-        checks.append(CheckSpec("ffmpeg e2e", (uv, "run", "pytest", "-m", "e2e", "-q")))
+        checks.extend([
+            CheckSpec(
+                "ffmpeg e2e + coverage",
+                (
+                    uv, "run", "pytest", "-m", "e2e", "-q", "--cov=helpers",
+                    "--cov-append", "--cov-report=", "--cov-fail-under=0",
+                ),
+            ),
+            CheckSpec(
+                "aggregate coverage >=65%",
+                (uv, "run", "coverage", "report", "--fail-under=65"),
+            ),
+        ])
     if not skip_build:
-        checks.append(CheckSpec("package build", (uv, "build")))
+        checks.append(CheckSpec("package build", (uv, "build", "--clear")))
     return checks
 
 
@@ -162,6 +178,114 @@ def artifact_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def git_release_identity(
+    repo_root: Path,
+    git: str,
+    runner: Runner = subprocess.run,
+) -> dict[str, str | int]:
+    completed = runner(
+        [git, "show", "-s", "--format=%H%n%ct", "HEAD"],
+        cwd=repo_root,
+        text=True,
+        capture_output=True,
+    )
+    lines = completed.stdout.strip().splitlines() if completed.returncode == 0 else []
+    if len(lines) != 2 or not lines[1].isdigit():
+        raise RuntimeError("could not determine release commit identity")
+    return {"git_commit": lines[0], "source_date_epoch": int(lines[1])}
+
+
+def artifact_records(repo_root: Path, paths: Sequence[Path]) -> list[dict[str, str | int]]:
+    return [
+        {
+            "path": str(path.relative_to(repo_root)),
+            "size": path.stat().st_size,
+            "sha256": artifact_sha256(path),
+        }
+        for path in paths
+    ]
+
+
+def normalize_sdist(path: Path, source_date_epoch: int) -> None:
+    """Rewrite an sdist with stable tar metadata and a stable gzip header."""
+
+    temporary = path.with_suffix(".tar.gz.tmp")
+    try:
+        with tarfile.open(path, "r:gz") as source, temporary.open("wb") as raw:
+            with gzip.GzipFile(
+                filename="",
+                mode="wb",
+                fileobj=raw,
+                compresslevel=9,
+                mtime=source_date_epoch,
+            ) as compressed:
+                with tarfile.open(
+                    fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT
+                ) as target:
+                    for original in source.getmembers():
+                        member = copy.copy(original)
+                        member.mtime = source_date_epoch
+                        member.uid = 0
+                        member.gid = 0
+                        member.uname = ""
+                        member.gname = ""
+                        member.pax_headers = {}
+                        contents = source.extractfile(original) if original.isfile() else None
+                        try:
+                            target.addfile(member, contents)
+                        finally:
+                            if contents is not None:
+                                contents.close()
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def reproducibility_result(
+    before: list[dict[str, str | int]],
+    after: list[dict[str, str | int]],
+) -> CheckResult:
+    passed = before == after
+    return CheckResult(
+        name="reproducible artifact hashes",
+        command=["compare", "artifact", "sha256"],
+        returncode=0 if passed else 1,
+        duration_s=0.0,
+        output=None if passed else json.dumps({"first": before, "second": after}),
+    )
+
+
+def write_release_manifest(
+    repo_root: Path,
+    *,
+    version: str,
+    identity: dict[str, str | int],
+    artifacts: list[dict[str, str | int]],
+    results: Sequence[CheckResult],
+) -> Path:
+    path = repo_root / "dist" / "release-manifest.json"
+    payload = {
+        "document_type": "nu_video_use_release_manifest",
+        "schema_version": "1.0",
+        "version": version,
+        **identity,
+        "uv_lock_sha256": artifact_sha256(repo_root / "uv.lock"),
+        "artifacts": artifacts,
+        "checks": [
+            {"name": result.name, "passed": result.passed, "duration_s": result.duration_s}
+            for result in results
+        ],
+        "passed": all(result.passed for result in results),
+    }
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(temporary, path)
+    return path
+
+
 def wheel_checks(uv: str, wheel: Path, version: str, venv: Path) -> list[CheckSpec]:
     if sys.platform == "win32":
         python = venv / "Scripts" / "python.exe"
@@ -176,11 +300,15 @@ def wheel_checks(uv: str, wheel: Path, version: str, venv: Path) -> list[CheckSp
         "helpers.asr_stability, helpers.credentials, helpers.data_policy, "
         "helpers.ingest, helpers.inventory, "
         "helpers.archive_audit, helpers.archive_experiment, helpers.experiment, "
-        "helpers.project, helpers.rebase_project, helpers.restore_experiment, "
+        "helpers.project, helpers.rebase_project, helpers.release_evidence, "
+        "helpers.restore_experiment, "
         "helpers.transcribe, helpers.video_use; "
         f"assert version('video-use') == {version!r}; "
+        "assert helpers.release_evidence.load_manifest("
+        "helpers.release_evidence.DEFAULT_MANIFEST)['version'] == 1; "
         "assert files('helpers').joinpath('asr_models.json').is_file(); "
-        "assert files('helpers').joinpath('edl.schema.json').is_file()"
+        "assert files('helpers').joinpath('edl.schema.json').is_file(); "
+        "assert files('helpers').joinpath('release-evidence.json').is_file()"
     )
     return [
         CheckSpec("clean venv", (uv, "venv", "--python", sys.executable, str(venv))),
@@ -198,6 +326,7 @@ def wheel_checks(uv: str, wheel: Path, version: str, venv: Path) -> list[CheckSp
         CheckSpec("wheel inventory CLI", (str(cli), "inventory", "--help")),
         CheckSpec("wheel project CLI", (str(cli), "project", "--help")),
         CheckSpec("wheel rebase CLI", (str(cli), "rebase", "--help")),
+        CheckSpec("wheel release evidence CLI", (str(cli), "release-evidence", "--help")),
         CheckSpec("wheel ASR dataset CLI", (str(cli), "asr-dataset", "--help")),
         CheckSpec(
             "wheel ASR quality expansion CLI",
@@ -240,6 +369,8 @@ def main() -> None:
         print(f"[release-check] warning: allowing {len(changes)} dirty path(s)")
 
     version = project_version(repo_root)
+    identity = git_release_identity(repo_root, git)
+    os.environ["SOURCE_DATE_EPOCH"] = str(identity["source_date_epoch"])
     started = time.monotonic()
     results = run_checks(
         base_checks(uv, git, skip_e2e=args.skip_e2e, skip_build=args.skip_build),
@@ -249,23 +380,41 @@ def main() -> None:
     )
 
     artifacts: list[dict[str, str | int]] = []
+    manifest_path: Path | None = None
     passed = all(result.passed for result in results)
     if passed and not args.skip_build:
         wheel, sdist = find_built_artifacts(repo_root, version)
-        with tempfile.TemporaryDirectory(prefix="video-use-release-check-") as temp_dir:
-            clean_results = run_checks(
-                wheel_checks(uv, wheel, version, Path(temp_dir) / "venv"),
-                repo_root,
-                capture=args.json,
-                keep_going=args.keep_going,
-            )
-        results.extend(clean_results)
+        normalize_sdist(sdist, int(identity["source_date_epoch"]))
+        first_artifacts = artifact_records(repo_root, (wheel, sdist))
+        rebuild = run_check(
+            CheckSpec("reproducible package rebuild", (uv, "build", "--clear")),
+            repo_root,
+            capture=args.json,
+        )
+        results.append(rebuild)
+        if rebuild.passed:
+            wheel, sdist = find_built_artifacts(repo_root, version)
+            normalize_sdist(sdist, int(identity["source_date_epoch"]))
+            artifacts = artifact_records(repo_root, (wheel, sdist))
+            results.append(reproducibility_result(first_artifacts, artifacts))
+        if all(result.passed for result in results):
+            with tempfile.TemporaryDirectory(prefix="video-use-release-check-") as temp_dir:
+                clean_results = run_checks(
+                    wheel_checks(uv, wheel, version, Path(temp_dir) / "venv"),
+                    repo_root,
+                    capture=args.json,
+                    keep_going=args.keep_going,
+                )
+            results.extend(clean_results)
         passed = all(result.passed for result in results)
-        artifacts = [
-            {"path": str(path.relative_to(repo_root)), "size": path.stat().st_size,
-             "sha256": artifact_sha256(path)}
-            for path in (wheel, sdist)
-        ]
+        if passed and not changes:
+            manifest_path = write_release_manifest(
+                repo_root,
+                version=version,
+                identity=identity,
+                artifacts=artifacts,
+                results=results,
+            )
 
     report = {
         "version": version,
@@ -274,12 +423,17 @@ def main() -> None:
         "duration_s": round(time.monotonic() - started, 3),
         "checks": [asdict(result) | {"passed": result.passed} for result in results],
         "artifacts": artifacts,
+        "release_manifest": (
+            str(manifest_path.relative_to(repo_root)) if manifest_path is not None else None
+        ),
     }
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         print("\n[release-check] " + ("PASS" if passed else "FAIL"))
         print(f"version={version} checks={len(results)} duration={report['duration_s']}s")
+        if manifest_path is not None:
+            print(f"manifest={manifest_path.relative_to(repo_root)}")
         for artifact in artifacts:
             print(f"{artifact['sha256']}  {artifact['path']}")
     raise SystemExit(0 if passed else 1)

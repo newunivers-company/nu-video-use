@@ -61,7 +61,7 @@ jobs:
       - name: Install release dependencies
         run: uv sync --extra dev
       - name: Run clean-wheel release gate
-        run: uv run video-use release-check --skip-e2e
+        run: uv run video-use release-check
       - uses: actions/upload-artifact@v4
         with:
           name: video-use-dist

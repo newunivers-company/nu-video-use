@@ -12,6 +12,22 @@ except ImportError:
     from helpers.asr_eval import lexical_hypothesis, normalize_for_cer
 
 
+STABILITY_PROFILES = {
+    "standard": {
+        "min_text_stability": 0.70,
+        "min_cut_stability": 1.0,
+        "max_mean_cer_range": 0.01,
+        "max_clip_cer_range": 0.05,
+    },
+    "release": {
+        "min_text_stability": 0.75,
+        "min_cut_stability": 1.0,
+        "max_mean_cer_range": 0.005,
+        "max_clip_cer_range": 0.04,
+    },
+}
+
+
 def _load(path: Path) -> dict:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
@@ -197,21 +213,28 @@ def main() -> None:
         required=True,
     )
     parser.add_argument("--json", type=Path, required=True)
-    parser.add_argument("--min-text-stability", type=float, default=0.70)
-    parser.add_argument("--min-cut-stability", type=float, default=1.0)
-    parser.add_argument("--max-mean-cer-range", type=float, default=0.01)
-    parser.add_argument("--max-clip-cer-range", type=float, default=0.05)
+    parser.add_argument(
+        "--profile", choices=sorted(STABILITY_PROFILES), default="standard"
+    )
+    parser.add_argument("--min-text-stability", type=float)
+    parser.add_argument("--min-cut-stability", type=float)
+    parser.add_argument("--max-mean-cer-range", type=float)
+    parser.add_argument("--max-clip-cer-range", type=float)
     args = parser.parse_args()
+    thresholds = {
+        name: getattr(args, name)
+        if getattr(args, name) is not None
+        else STABILITY_PROFILES[args.profile][name]
+        for name in STABILITY_PROFILES[args.profile]
+    }
     result = analyze(
         [
             (label, Path(report), Path(transcripts))
             for label, report, transcripts in args.run
         ],
-        min_text_stability=args.min_text_stability,
-        min_cut_stability=args.min_cut_stability,
-        max_mean_cer_range=args.max_mean_cer_range,
-        max_clip_cer_range=args.max_clip_cer_range,
+        **thresholds,
     )
+    result["profile"] = args.profile
     args.json.parent.mkdir(parents=True, exist_ok=True)
     args.json.write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

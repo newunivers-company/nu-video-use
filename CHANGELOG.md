@@ -4,6 +4,20 @@ This project follows Semantic Versioning. Dates use ISO 8601.
 
 ## 0.3.0 — 2026-08-12
 
+- Add release-grade ASR profiles with verified-reference, P95, complete
+  language/condition-stratum, per-stratum editability, and three-run stability
+  gates; score hallucinated repetition as excess over the best verified
+  reference rather than penalizing natural repeated phrases.
+- Enforce dataset egress policy in direct transcription commands, add
+  route-specific doctor readiness that fails when required CUDA or hosted
+  credentials are unavailable, and add immutable release-evidence manifests.
+- Raise branch-coverage floors from 51% to 57% for fast checks and 65% across
+  the complete FFmpeg suite, add archive interruption fault injection, and make
+  wheel/sdist artifacts byte-reproducible with a commit-bound release manifest.
+- Recover and revalidate the interrupted 90-clip final experiment, run two new
+  Hosted+Qwen stability measurements, preserve the partial staging as a
+  forensic snapshot, and return the full NAS audit to zero issues.
+
 - Add deterministic ASR condition-dataset generation, independently validated
   corpus references, worst-clip/per-language CER gates, and a measured
   `quality` route combining Hosted Scribe JA/ZH/KO text with Qwen alignment while
