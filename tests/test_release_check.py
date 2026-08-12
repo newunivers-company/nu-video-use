@@ -23,6 +23,8 @@ def test_default_plan_contains_every_release_gate():
         "unit/integration + coverage",
         "ffmpeg e2e + coverage",
         "aggregate coverage >=65%",
+        "coverage JSON",
+        "critical module coverage floors",
         "package build",
     ]
     assert checks[4].command[-3:] == ("check", "helpers", "tests")
@@ -36,6 +38,8 @@ def test_fast_plan_can_skip_e2e_and_build():
     assert "ffmpeg e2e" not in names
     assert "ffmpeg e2e + coverage" not in names
     assert "aggregate coverage >=65%" not in names
+    assert "coverage JSON" not in names
+    assert "critical module coverage floors" not in names
     assert "package build" not in names
 
 
@@ -180,6 +184,7 @@ def test_clean_wheel_plan_checks_imports_and_all_public_entrypoints(tmp_path):
         "wheel project CLI",
         "wheel rebase CLI",
         "wheel release evidence CLI",
+        "wheel release finalize CLI",
         "wheel ASR dataset CLI",
         "wheel ASR quality expansion CLI",
         "wheel ASR regression CLI",
@@ -188,3 +193,16 @@ def test_clean_wheel_plan_checks_imports_and_all_public_entrypoints(tmp_path):
         "wheel render CLI",
         "wheel doctor",
     ]
+
+
+def test_normalized_sdist_is_installed_and_imported(tmp_path):
+    sdist = tmp_path / "video_use-1.2.3.tar.gz"
+    checks = release_check.sdist_checks("uv", sdist, "1.2.3", tmp_path / "venv")
+
+    assert [check.name for check in checks] == [
+        "clean sdist venv",
+        "install normalized sdist",
+        "sdist imports",
+        "sdist version",
+    ]
+    assert str(sdist) in checks[1].command

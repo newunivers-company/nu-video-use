@@ -48,7 +48,7 @@ MAX_AV_DRIFT_MS = 60.0
 @dataclass
 class Finding:
     check: str
-    severity: str          # "fail" | "warn"
+    severity: str          # fail | warn | accepted | inconclusive | skipped
     message: str
     at: float | None = None
 
@@ -63,19 +63,30 @@ class Report:
     # 지워 버리면 다음 편집에서 진짜 실수를 놓친다. 그래서 **EDL 에 기록으로**
     # 남기게 한다: "봤고, 의도한 것이다".
     accepted: set[str] = field(default_factory=set)
+    strict_inconclusive: bool = False
 
     def fail(self, check: str, msg: str, at: float | None = None) -> None:
-        sev = "warn" if check in self.accepted else "fail"
-        if sev == "warn":
+        sev = "accepted" if check in self.accepted else "fail"
+        if sev == "accepted":
             msg = f"(EDL 에서 인지됨) {msg}"
         self.findings.append(Finding(check, sev, msg, at))
 
     def warn(self, check: str, msg: str, at: float | None = None) -> None:
         self.findings.append(Finding(check, "warn", msg, at))
 
+    def inconclusive(self, check: str, msg: str, at: float | None = None) -> None:
+        self.findings.append(Finding(check, "inconclusive", msg, at))
+
+    def skipped(self, check: str, msg: str) -> None:
+        self.findings.append(Finding(check, "skipped", msg))
+
     @property
     def failed(self) -> bool:
-        return any(f.severity == "fail" for f in self.findings)
+        return any(
+            f.severity == "fail"
+            or (self.strict_inconclusive and f.severity == "inconclusive")
+            for f in self.findings
+        )
 
 
 # -------- 측정 유틸 -----------------------------------------------------------
@@ -240,7 +251,7 @@ def check_ranges_within_sources(edl: dict, edit_dir: Path, rep: Report) -> None:
                 cache[name] = None
         dur = cache[name]
         if dur is None:
-            rep.warn("source_missing", f"[{i}] {name}: 소스를 읽을 수 없습니다")
+            rep.inconclusive("source_missing", f"[{i}] {name}: 소스를 읽을 수 없습니다")
             continue
         end = float(r["end"])
         if end > dur + 0.02:
@@ -299,9 +310,11 @@ def check_black_frames(out: Path, boundaries: list[float], total: float,
         probes.append((f"컷 직전 {b:.2f}s", max(0.0, b - 0.10)))
         probes.append((f"컷 직후 {b:.2f}s", b + 0.10))
     flagged = []
+    missing_samples = []
     for label, t in probes:
         st = frame_stats(out, t)
         if st is None:
+            missing_samples.append((label, t))
             continue
         mean, std, dark = st
         if dark >= 0.85:
@@ -313,6 +326,11 @@ def check_black_frames(out: Path, boundaries: list[float], total: float,
         rep.fail("black_frame",
                  f"{label}: 화면의 {dark:.0%} 가 검습니다 (평균 밝기 {mean:.3f}) — "
                  f"소스 말미의 페이드아웃을 물려받았을 수 있습니다", t)
+    if missing_samples:
+        rep.inconclusive(
+            "black_frame_measurement",
+            f"{len(missing_samples)}개 경계 프레임을 디코드할 수 없어 블랙 프레임 검사가 불완전합니다",
+        )
     rep.measures["black_frames"] = len(flagged)
 
 
@@ -325,6 +343,7 @@ def check_audio_pops(out: Path, boundaries: list[float], rep: Report,
     """
     pcm = decode_audio(out)
     if pcm.size == 0:
+        rep.inconclusive("audio_pop_measurement", "오디오를 디코드할 수 없어 팝 검사를 수행하지 못했습니다")
         return
     k = SR // 200  # 5ms
     worst = 0.0
@@ -411,9 +430,11 @@ def check_caption_visibility(
     base가 없는 외부 렌더는 cue/on-gap 분산 비교로 제한적으로 판정한다.
     """
     if srt is None or not srt.exists():
+        rep.inconclusive("caption_visibility", "자막 파일이 없어 가시성을 측정하지 못했습니다")
         return
     cues = parse_srt(srt)
     if not cues:
+        rep.inconclusive("caption_visibility", "자막 cue가 없어 가시성을 측정하지 못했습니다")
         return
 
     sampled = _evenly_sampled_cues(cues)
@@ -442,7 +463,7 @@ def check_caption_visibility(
                 }
             )
         if not evidence:
-            rep.warn("caption_visibility", "자막/base 프레임을 비교할 수 없습니다")
+            rep.inconclusive("caption_visibility", "자막/base 프레임을 비교할 수 없습니다")
             return
         visible = [
             item
@@ -491,7 +512,7 @@ def check_caption_visibility(
         off_std = [float(pixels.std()) for pixels in off if pixels is not None]
 
     if not on_std:
-        rep.warn("caption_visibility", "자막 구간 프레임을 샘플링할 수 없습니다")
+        rep.inconclusive("caption_visibility", "자막 구간 프레임을 샘플링할 수 없습니다")
         return
     rep.measures["caption_band_std_on"] = round(float(np.mean(on_std)), 4)
     if off_std:
@@ -502,7 +523,7 @@ def check_caption_visibility(
                      f"({np.mean(off_std):.3f})과 다르지 않습니다 — 자막이 그려지지 "
                      f"않았거나 오버레이에 가렸을 수 있습니다")
     else:
-        rep.warn(
+        rep.inconclusive(
             "caption_visibility",
             "비교할 무자막 프레임이 없어 자막 가시성 판정이 제한적입니다",
         )
@@ -551,7 +572,7 @@ def check_stream_consistency(out: Path, edl: dict, rep: Report) -> None:
         if v.get("codec_name") != "h264":
             rep.warn("video_codec", f"배포 영상 코덱이 H.264 가 아닙니다: {v.get('codec_name')}")
     if a is None:
-        rep.warn("audio_stream", "출력에 오디오 스트림이 없습니다")
+        rep.inconclusive("audio_stream", "출력에 오디오 스트림이 없습니다")
     else:
         sample_rate = int(a.get("sample_rate") or 0)
         channels = int(a.get("channels") or 0)
@@ -573,6 +594,10 @@ def check_loudness(out: Path, rep: Report, target: float = -14.0,
         capture_output=True, text=True)
     m = re.search(r'"input_i"\s*:\s*"(-?[\d.]+|-inf)"', proc.stderr)
     if not m:
+        rep.inconclusive(
+            "loudness_measurement",
+            f"ffmpeg loudness 측정 결과를 해석할 수 없습니다 (exit={proc.returncode})",
+        )
         return
     if m.group(1) == "-inf":
         rep.measures["loudness_lufs"] = None
@@ -594,10 +619,17 @@ def verify(
     subtitles: Path | None = None,
     *,
     check_subtitles: bool = True,
+    profile: str = "preview",
 ) -> Report:
     edl = json.loads(edl_path.read_text(encoding="utf-8"))
     edit_dir = edl_path.parent
-    rep = Report(accepted=set(edl.get("accept") or []))
+    if profile not in {"preview", "final"}:
+        raise ValueError(f"unknown verification profile: {profile}")
+    rep = Report(
+        accepted=set(edl.get("accept") or []),
+        strict_inconclusive=profile == "final",
+    )
+    rep.measures["profile"] = profile
 
     preflight = validate_edl(
         edl,
@@ -649,16 +681,19 @@ def verify(
             rep,
             reference=find_caption_reference(edit_dir, rendered),
         )
+    else:
+        rep.skipped("caption_visibility", "자막 검사가 명시적으로 비활성화되었습니다")
     check_loudness(rendered, rep)
     return rep
 
 
-def main() -> None:
+def main() -> None:  # pragma: no cover - clean-wheel CLI smoke
     ap = argparse.ArgumentParser(description="Machine-check a rendered edit")
     ap.add_argument("edl", type=Path)
     ap.add_argument("--rendered", type=Path, required=True)
     ap.add_argument("--subtitles", type=Path, default=None)
     ap.add_argument("--no-subtitles", action="store_true", help="Skip caption visibility checks")
+    ap.add_argument("--profile", choices=["preview", "final"], default="preview")
     ap.add_argument("--json", type=Path, default=None, help="리포트를 JSON 으로 저장")
     args = ap.parse_args()
 
@@ -670,6 +705,7 @@ def main() -> None:
     rep = verify(
         args.edl.resolve(), args.rendered.resolve(), args.subtitles,
         check_subtitles=not args.no_subtitles,
+        profile=args.profile,
     )
 
     print("측정값")
@@ -681,7 +717,14 @@ def main() -> None:
     else:
         fails = [f for f in rep.findings if f.severity == "fail"]
         warns = [f for f in rep.findings if f.severity == "warn"]
-        print(f"{'FAIL' if fails else 'PASS'} — 실패 {len(fails)}건, 경고 {len(warns)}건")
+        accepted = [f for f in rep.findings if f.severity == "accepted"]
+        inconclusive = [f for f in rep.findings if f.severity == "inconclusive"]
+        skipped = [f for f in rep.findings if f.severity == "skipped"]
+        print(
+            f"{'FAIL' if rep.failed else 'PASS'} — 실패 {len(fails)}건, "
+            f"경고 {len(warns)}건, 인지 {len(accepted)}건, "
+            f"판정불가 {len(inconclusive)}건, 건너뜀 {len(skipped)}건"
+        )
         for f in rep.findings:
             at = f" @{f.at:.2f}s" if f.at is not None else ""
             print(f"  [{f.severity.upper()}] {f.check}{at}: {f.message}")

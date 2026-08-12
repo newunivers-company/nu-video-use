@@ -3,20 +3,28 @@
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
 try:
-    from archive_experiment import DEFAULT_MOUNT_ROOT, DEFAULT_NAS_ROOT, ArchiveError
+    from archive_experiment import (
+        DEFAULT_MOUNT_ROOT,
+        DEFAULT_NAS_ROOT,
+        ArchiveError,
+        sha256_file,
+    )
     from experiment import ExperimentError, audit_archives
 except ImportError:
     from helpers.archive_experiment import (
         DEFAULT_MOUNT_ROOT,
         DEFAULT_NAS_ROOT,
         ArchiveError,
+        sha256_file,
     )
     from helpers.experiment import ExperimentError, audit_archives
 
@@ -34,7 +42,23 @@ class EvidenceError(RuntimeError):
     """Release evidence cannot support the claimed release."""
 
 
-def load_manifest(path: Path) -> dict[str, Any]:
+def current_release() -> str:
+    pyproject = REPO_ROOT / "pyproject.toml"
+    if pyproject.is_file():
+        text = pyproject.read_text(encoding="utf-8")
+        project = text.split("[project]", 1)
+        if len(project) == 2:
+            section = project[1].split("\n[", 1)[0]
+            match = re.search(r'^version\s*=\s*["\']([^"\']+)["\']', section, re.MULTILINE)
+            if match:
+                return match.group(1)
+    try:
+        return importlib.metadata.version("video-use")
+    except importlib.metadata.PackageNotFoundError as exc:
+        raise EvidenceError("cannot determine installed video-use release") from exc
+
+
+def load_manifest(path: Path, *, expected_release: str | None = None) -> dict[str, Any]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -44,10 +68,22 @@ def load_manifest(path: Path) -> dict[str, Any]:
     experiments = payload.get("experiments")
     if not isinstance(experiments, list) or not experiments:
         raise EvidenceError("evidence manifest must declare at least one experiment")
+    release = payload.get("release")
+    if not isinstance(release, str) or not release:
+        raise EvidenceError("evidence manifest must declare a release")
+    if expected_release is not None and release != expected_release:
+        raise EvidenceError(
+            f"evidence release {release} does not match expected release {expected_release}"
+        )
     return payload
 
 
-def assess_evidence(manifest: dict[str, Any], audit: dict[str, Any]) -> dict[str, Any]:
+def assess_evidence(
+    manifest: dict[str, Any],
+    audit: dict[str, Any],
+    *,
+    expected_release: str | None = None,
+) -> dict[str, Any]:
     issues = list(audit.get("issues") or [])
     archived = {
         item.get("experiment_id"): item
@@ -55,6 +91,12 @@ def assess_evidence(manifest: dict[str, Any], audit: dict[str, Any]) -> dict[str
         if isinstance(item, dict) and isinstance(item.get("experiment_id"), str)
     }
     checked = []
+    if expected_release is not None and manifest.get("release") != expected_release:
+        issues.append({
+            "code": "release_mismatch",
+            "expected": expected_release,
+            "actual": manifest.get("release"),
+        })
     seen: set[str] = set()
     for index, expected in enumerate(manifest.get("experiments", [])):
         if not isinstance(expected, dict):
@@ -69,11 +111,13 @@ def assess_evidence(manifest: dict[str, Any], audit: dict[str, Any]) -> dict[str
             issues.append({"code": "duplicate_experiment", "experiment_id": experiment_id})
             continue
         seen.add(experiment_id)
-        actual = archived.get(experiment_id)
-        if actual is None:
+        collection = archived.get(experiment_id)
+        if collection is None:
             issues.append({"code": "missing_experiment", "experiment_id": experiment_id})
             continue
-        if not actual.get("payload_verified"):
+        if not isinstance(collection.get("snapshots"), list) and not collection.get(
+            "payload_verified"
+        ):
             issues.append({"code": "payload_not_verified", "experiment_id": experiment_id})
         if (
             not isinstance(tree, str)
@@ -81,13 +125,29 @@ def assess_evidence(manifest: dict[str, Any], audit: dict[str, Any]) -> dict[str
             or any(character not in "0123456789abcdef" for character in tree)
         ):
             issues.append({"code": "manifest_tree_sha256", "experiment_id": experiment_id})
-        elif actual.get("tree_sha256") != tree:
+            continue
+        candidates = collection.get("snapshots")
+        if not isinstance(candidates, list):
+            candidates = [collection]
+        actual = next(
+            (
+                item for item in candidates
+                if isinstance(item, dict) and item.get("tree_sha256") == tree
+            ),
+            None,
+        )
+        if actual is None:
             issues.append({
                 "code": "tree_sha256_mismatch",
                 "experiment_id": experiment_id,
                 "expected": tree,
-                "actual": actual.get("tree_sha256"),
+                "actual": [
+                    item.get("tree_sha256") for item in candidates if isinstance(item, dict)
+                ],
             })
+            continue
+        if not actual.get("payload_verified"):
+            issues.append({"code": "payload_not_verified", "experiment_id": experiment_id})
         checked.append({
             "experiment_id": experiment_id,
             "tree_sha256": actual.get("tree_sha256"),
@@ -100,12 +160,14 @@ def assess_evidence(manifest: dict[str, Any], audit: dict[str, Any]) -> dict[str
         "release": manifest.get("release"),
         "checked": checked,
         "pending_count": audit.get("pending_count"),
+        "audited_snapshot_count": audit.get("snapshot_count"),
+        "verified_snapshot_count": audit.get("verified_snapshot_count"),
         "issues": issues,
         "passed": not issues,
     }
 
 
-def parser() -> argparse.ArgumentParser:
+def parser() -> argparse.ArgumentParser:  # pragma: no cover - clean-wheel CLI smoke
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     ap.add_argument(
@@ -124,17 +186,21 @@ def parser() -> argparse.ArgumentParser:
     return ap
 
 
-def main() -> None:
+def main() -> None:  # pragma: no cover - clean-wheel CLI smoke
     args = parser().parse_args()
     try:
-        manifest = load_manifest(args.manifest.expanduser().resolve())
+        manifest_path = args.manifest.expanduser().resolve()
+        release = current_release()
+        manifest = load_manifest(manifest_path, expected_release=release)
         audit, _passed = audit_archives(
             args.nas_root,
             mount_root=None if args.no_mount_check else args.mount_root,
             pending_root=args.pending_root,
             verify_payloads=True,
         )
-        report = assess_evidence(manifest, audit)
+        report = assess_evidence(manifest, audit, expected_release=release)
+        report["evidence_manifest"] = str(manifest_path)
+        report["evidence_manifest_sha256"] = sha256_file(manifest_path)
     except (ArchiveError, EvidenceError, ExperimentError, OSError) as exc:
         print(f"release-evidence: error: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc

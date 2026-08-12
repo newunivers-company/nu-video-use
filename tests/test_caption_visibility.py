@@ -60,3 +60,23 @@ def test_reference_comparison_identifies_the_missing_cue(tmp_path, monkeypatch):
     finding = next(item for item in report.findings if item.check == "caption_visibility")
     assert finding.severity == "fail"
     assert "[2]" in finding.message
+
+
+def test_inconclusive_measurements_fail_only_in_final_profile(tmp_path, monkeypatch):
+    rendered = tmp_path / "final.mp4"
+    rendered.touch()
+    monkeypatch.setattr(
+        verify.subprocess,
+        "run",
+        lambda *args, **kwargs: type("Result", (), {"stderr": "unparseable", "returncode": 1})(),
+    )
+
+    preview = verify.Report(strict_inconclusive=False)
+    final = verify.Report(strict_inconclusive=True)
+    verify.check_loudness(rendered, preview)
+    verify.check_loudness(rendered, final)
+
+    assert preview.findings[0].severity == "inconclusive"
+    assert preview.failed is False
+    assert final.findings[0].severity == "inconclusive"
+    assert final.failed is True

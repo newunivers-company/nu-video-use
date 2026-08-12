@@ -20,10 +20,13 @@ from typing import Any, TextIO
 
 try:
     from .archive_experiment import (
+        ARCHIVE_DOCUMENT_TYPE,
         ARCHIVE_MANIFEST,
         DEFAULT_MOUNT_ROOT,
         DEFAULT_NAS_ROOT,
         LOCAL_RECEIPT,
+        RECEIPT_DOCUMENT_TYPE,
+        SUPPORTED_SCHEMA_VERSIONS,
         ArchiveError,
         _validate_experiment_id,
         _validate_mount,
@@ -35,10 +38,13 @@ try:
     )
 except ImportError:
     from archive_experiment import (
+        ARCHIVE_DOCUMENT_TYPE,
         ARCHIVE_MANIFEST,
         DEFAULT_MOUNT_ROOT,
         DEFAULT_NAS_ROOT,
         LOCAL_RECEIPT,
+        RECEIPT_DOCUMENT_TYPE,
+        SUPPORTED_SCHEMA_VERSIONS,
         ArchiveError,
         _validate_experiment_id,
         _validate_mount,
@@ -366,35 +372,147 @@ def audit_archives(
     experiments: list[dict[str, Any]] = []
     if not nas_root.is_dir():
         raise ExperimentError(f"NAS experiment root does not exist: {nas_root}")
-    for experiment_dir in sorted(path for path in nas_root.iterdir() if path.is_dir()):
-        staging = sorted((experiment_dir / "snapshots").glob(".staging-*"))
+    total_snapshots = 0
+    verified_snapshots = 0
+    for experiment_dir in sorted(nas_root.iterdir()):
+        if experiment_dir.is_symlink():
+            issues.append({"code": "invalid_experiment_entry", "path": str(experiment_dir)})
+            continue
+        if not experiment_dir.is_dir():
+            continue
+        try:
+            _validate_experiment_id(experiment_dir.name)
+        except ArchiveError as exc:
+            issues.append({
+                "code": "invalid_experiment_id", "path": str(experiment_dir), "error": str(exc)
+            })
+            continue
+        snapshots_dir = experiment_dir / "snapshots"
+        staging = sorted(snapshots_dir.glob(".staging-*"))
         for path in staging:
             issues.append({"code": "stale_staging", "path": str(path)})
+        snapshot_records: list[dict[str, Any]] = []
+        completed_snapshots: list[Path] = []
+        if snapshots_dir.is_dir() and not snapshots_dir.is_symlink():
+            for path in sorted(snapshots_dir.iterdir()):
+                if path.name.startswith(".staging-"):
+                    continue
+                if path.is_symlink() or not path.is_dir():
+                    issues.append({"code": "invalid_snapshot_entry", "path": str(path)})
+                    continue
+                completed_snapshots.append(path)
+        elif not snapshots_dir.exists():
+            issues.append({"code": "missing_snapshots", "path": str(experiment_dir)})
+        else:
+            issues.append({"code": "invalid_snapshots", "path": str(snapshots_dir)})
+
+        previous_tree: str | None = None
+        for snapshot in completed_snapshots:
+            total_snapshots += 1
+            declared_tree: str | None = None
+            try:
+                if snapshot.resolve().parent != snapshots_dir.resolve():
+                    raise ExperimentError("snapshot resolves outside its experiment snapshots directory")
+                raw_manifest = load_json(snapshot / ARCHIVE_MANIFEST)
+                if isinstance(raw_manifest, dict) and isinstance(
+                    raw_manifest.get("tree_sha256"), str
+                ):
+                    declared_tree = raw_manifest["tree_sha256"]
+                if verify_payloads:
+                    manifest = verify_snapshot(snapshot)
+                else:
+                    manifest = raw_manifest
+                    if not isinstance(manifest, dict):
+                        raise ExperimentError("archive manifest is not an object")
+                    if manifest.get("document_type") != ARCHIVE_DOCUMENT_TYPE:
+                        raise ExperimentError("archive manifest document_type is invalid")
+                    if manifest.get("schema_version") not in SUPPORTED_SCHEMA_VERSIONS:
+                        raise ExperimentError("archive manifest schema_version is invalid")
+                    if manifest.get("archive_id") != snapshot.name:
+                        raise ExperimentError("archive_id does not match snapshot directory")
+                    if manifest.get("experiment_id") != experiment_dir.name:
+                        raise ExperimentError("manifest experiment_id does not match collection")
+                    files = manifest.get("files")
+                    if not isinstance(files, list) or not files:
+                        raise ExperimentError("archive manifest files are missing")
+                    tree = manifest.get("tree_sha256")
+                    if not isinstance(tree, str) or len(tree) != 64:
+                        raise ExperimentError("archive manifest tree_sha256 is invalid")
+                if manifest.get("experiment_id") != experiment_dir.name:
+                    raise ExperimentError("manifest experiment_id does not match collection")
+                if (
+                    manifest.get("schema_version") == "1.1"
+                    and manifest.get("previous_tree_sha256") != previous_tree
+                ):
+                    raise ExperimentError("snapshot history link does not match previous tree")
+                record = {
+                    "archive_id": snapshot.name,
+                    "snapshot": str(snapshot.resolve()),
+                    "tree_sha256": manifest["tree_sha256"],
+                    "file_count": manifest["file_count"],
+                    "total_bytes": manifest["total_bytes"],
+                    "archive_manifest_sha256": sha256_file(snapshot / ARCHIVE_MANIFEST),
+                    "payload_verified": verify_payloads,
+                    "is_latest": False,
+                }
+                snapshot_records.append(record)
+                if verify_payloads:
+                    verified_snapshots += 1
+            except (ArchiveError, ExperimentError, KeyError, OSError) as exc:
+                issues.append({
+                    "code": "invalid_snapshot", "path": str(snapshot), "error": str(exc)
+                })
+            finally:
+                if declared_tree is not None:
+                    previous_tree = declared_tree
+
         latest_path = experiment_dir / "latest.json"
         if not latest_path.is_file():
             issues.append({"code": "missing_latest", "path": str(experiment_dir)})
             continue
         try:
             latest = load_json(latest_path)
-            if not isinstance(latest, dict) or not latest.get("verified"):
+            if (
+                not isinstance(latest, dict)
+                or latest.get("document_type") != RECEIPT_DOCUMENT_TYPE
+                or not latest.get("verified")
+            ):
                 raise ExperimentError("latest receipt is not verified")
-            snapshot = Path(str(latest["snapshot"]))
-            if verify_payloads:
-                manifest = verify_snapshot(snapshot, expected_tree_sha256=latest["tree_sha256"])
-            else:
-                manifest = load_json(snapshot / ARCHIVE_MANIFEST)
-                if not isinstance(manifest, dict) or manifest.get("tree_sha256") != latest.get(
-                    "tree_sha256"
-                ):
-                    raise ExperimentError("latest receipt and manifest tree hashes differ")
+            if latest.get("experiment_id") != experiment_dir.name:
+                raise ExperimentError("latest receipt experiment_id does not match collection")
+            snapshot = Path(str(latest["snapshot"])).expanduser()
+            resolved_snapshot = snapshot.resolve()
+            if resolved_snapshot.parent != snapshots_dir.resolve() or snapshot.is_symlink():
+                raise ExperimentError("latest snapshot is outside its experiment snapshots directory")
+            matching = next(
+                (item for item in snapshot_records if Path(item["snapshot"]) == resolved_snapshot),
+                None,
+            )
+            if matching is None:
+                raise ExperimentError("latest receipt does not name a valid audited snapshot")
+            manifest_path = resolved_snapshot / ARCHIVE_MANIFEST
+            expected_manifest_path = Path(str(latest.get("archive_manifest", ""))).resolve()
+            if expected_manifest_path != manifest_path.resolve():
+                raise ExperimentError("latest archive_manifest path does not match snapshot")
+            if latest.get("archive_manifest_sha256") != matching["archive_manifest_sha256"]:
+                raise ExperimentError("latest archive manifest hash is stale")
+            for field in ("tree_sha256", "file_count", "total_bytes"):
+                if latest.get(field) != matching[field]:
+                    raise ExperimentError(f"latest receipt {field} does not match manifest")
+            matching["is_latest"] = True
             experiments.append(
                 {
                     "experiment_id": experiment_dir.name,
-                    "snapshot": str(snapshot),
-                    "tree_sha256": manifest["tree_sha256"],
-                    "file_count": manifest["file_count"],
-                    "total_bytes": manifest["total_bytes"],
-                    "payload_verified": verify_payloads,
+                    "snapshot": matching["snapshot"],
+                    "tree_sha256": matching["tree_sha256"],
+                    "file_count": matching["file_count"],
+                    "total_bytes": matching["total_bytes"],
+                    "payload_verified": matching["payload_verified"],
+                    "snapshot_count": len(completed_snapshots),
+                    "verified_count": sum(
+                        bool(item["payload_verified"]) for item in snapshot_records
+                    ),
+                    "snapshots": snapshot_records,
                 }
             )
         except (ArchiveError, ExperimentError, KeyError, OSError) as exc:
@@ -415,6 +533,8 @@ def audit_archives(
         "nas_root": str(nas_root),
         "verify_payloads": verify_payloads,
         "experiment_count": len(experiments),
+        "snapshot_count": total_snapshots,
+        "verified_snapshot_count": verified_snapshots,
         "experiments": experiments,
         "pending_count": len(pending_records),
         "issues": issues,
@@ -488,7 +608,7 @@ def _archive_options(parser: argparse.ArgumentParser, *, include_pending: bool =
         parser.add_argument("--pending-root", type=Path, default=default_pending_root())
 
 
-def parser() -> argparse.ArgumentParser:
+def parser() -> argparse.ArgumentParser:  # pragma: no cover - clean-wheel CLI smoke
     ap = argparse.ArgumentParser(description=__doc__)
     subparsers = ap.add_subparsers(dest="action", required=True)
 
@@ -517,7 +637,7 @@ def parser() -> argparse.ArgumentParser:
     return ap
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> int:  # pragma: no cover - clean-wheel CLI smoke
     raw_arguments = list(sys.argv[1:] if argv is None else argv)
     separated_command: list[str] | None = None
     if raw_arguments[:1] == ["run"] and "--" in raw_arguments:

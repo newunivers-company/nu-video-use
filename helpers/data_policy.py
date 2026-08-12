@@ -11,6 +11,9 @@ class DataPolicyError(RuntimeError):
     """A project policy explicitly refused the requested processing route."""
 
 
+HOSTED_ENGINES = {"scribe", "quality"}
+
+
 def resolve_data_policy_path(explicit: Path | None, edit_dir: Path) -> Path | None:
     """Return an explicit policy or the conventional project policy, if present."""
     if explicit is not None:
@@ -69,9 +72,33 @@ def validate_data_policy(path: Path, *, engine: str) -> dict[str, Any]:
     }
 
 
-def require_data_policy(path: Path | None, *, engine: str) -> dict[str, Any] | None:
+def require_data_policy(
+    path: Path | None,
+    *,
+    engine: str,
+    allow_unmanaged_egress: bool = False,
+    unmanaged_reason: str | None = None,
+) -> dict[str, Any] | None:
     """Validate a discovered policy and raise before any media is processed."""
     if path is None:
+        if engine in HOSTED_ENGINES:
+            if not allow_unmanaged_egress:
+                raise DataPolicyError(
+                    f"{engine} is a hosted-egress route and requires dataset-policy.json; "
+                    "use --allow-unmanaged-egress with --egress-reason only for an audited exception"
+                )
+            if not isinstance(unmanaged_reason, str) or not unmanaged_reason.strip():
+                raise DataPolicyError(
+                    "--allow-unmanaged-egress requires a non-empty --egress-reason"
+                )
+            return {
+                "path": None,
+                "passed": True,
+                "exception": "unmanaged_egress",
+                "reason": unmanaged_reason.strip(),
+                "engine": engine,
+                "issues": [],
+            }
         return None
     report = validate_data_policy(path, engine=engine)
     if not report["passed"]:

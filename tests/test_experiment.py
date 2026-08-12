@@ -4,6 +4,7 @@ import json
 import sys
 from pathlib import Path
 
+import archive_experiment
 import experiment
 import pytest
 import video_use
@@ -142,6 +143,59 @@ def test_audit_rejects_interrupted_staging_even_without_latest(tmp_path):
         "stale_staging",
         "missing_latest",
     }
+
+
+def test_audit_verifies_every_historical_snapshot(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    nas_root = tmp_path / "nas"
+    (source / "result.txt").write_text("first", encoding="utf-8")
+    first = archive_experiment.archive_experiment(
+        source, nas_root, experiment_id="history", mount_root=None
+    )
+    (source / "result.txt").write_text("second", encoding="utf-8")
+    second = archive_experiment.archive_experiment(
+        source, nas_root, experiment_id="history", mount_root=None
+    )
+    (Path(first["snapshot"]) / "payload/result.txt").write_text(
+        "tampered", encoding="utf-8"
+    )
+
+    report, passed = experiment.audit_archives(
+        nas_root,
+        mount_root=None,
+        pending_root=tmp_path / "pending",
+        verify_payloads=True,
+    )
+
+    assert passed is False
+    assert report["snapshot_count"] == 2
+    assert report["verified_snapshot_count"] == 1
+    assert any(issue["code"] == "invalid_snapshot" for issue in report["issues"])
+    assert report["experiments"][0]["snapshot"] == second["snapshot"]
+
+
+def test_audit_rejects_latest_pointer_outside_experiment_collection(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "result.txt").write_text("valid external payload", encoding="utf-8")
+    external = archive_experiment.archive_experiment(
+        source, tmp_path / "external", experiment_id="actual", mount_root=None
+    )
+    claimed = tmp_path / "nas/claimed"
+    (claimed / "snapshots").mkdir(parents=True)
+    (claimed / "latest.json").write_text(json.dumps(external), encoding="utf-8")
+
+    report, passed = experiment.audit_archives(
+        tmp_path / "nas",
+        mount_root=None,
+        pending_root=tmp_path / "pending",
+        verify_payloads=True,
+    )
+
+    assert passed is False
+    assert report["experiments"] == []
+    assert any(issue["code"] == "invalid_archive" for issue in report["issues"])
 
 
 def test_command_redaction_keeps_model_but_removes_secrets():

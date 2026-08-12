@@ -112,7 +112,8 @@ def test_hosted_batch_with_explicit_language_does_not_enter_auto_route(
         "argv",
         [
             "transcribe_batch.py", str(tmp_path), "--engine", "scribe",
-            "--language", "ko", "--workers", "1",
+            "--language", "ko", "--workers", "1", "--allow-unmanaged-egress",
+            "--egress-reason", "synthetic test media",
         ],
     )
 

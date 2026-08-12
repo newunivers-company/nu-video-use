@@ -87,7 +87,7 @@ Helpers (`helpers/transcribe.py`, `helpers/render.py`, etc.) live alongside this
 - **`validate_edl.py <edl.json>`** — render preflight. Checks schema, source ranges, word-level timestamps, cuts inside words, 30–200ms padding, overlay timing, paths, and output location. `render.py` invokes it automatically.
 - **`grade.py <in> -o <out>`** — ffmpeg filter chain grade. **Auto-analysis is the default mode**; `--preset <name>` for a fixed look, `--filter '<raw>'` for custom, `--analyze <clip>` to see what auto would do without writing a file, `--list-presets` to dump them all.
 - **`release_check.py`** — maintainer-only local release gate. Runs lock, compile, Ruff, branch-coverage, diff, real ffmpeg E2E, build, and clean-wheel checks from a repository checkout.
-- **`project.py run <sources_dir>`** — stateful production gate. Runs inventory → transcription → pack, stops for EDL approval when needed, then validate → render → verify → rendered timeline. Writes `project-run.json`, automatically reuses unchanged successful preparation stages, and stops at the first failed gate.
+- **`project.py run <sources_dir>`** — stateful production gate. Runs inventory → transcription → pack, requires `project approve` to bind strategy/EDL hashes before preview, and requires `project review` on the unchanged passing preview before final. Then runs validate → render → verify → rendered timeline. Writes `project-run.json`/`project-gates.json`, appends `project.md`, reuses unchanged successful preparation stages, caps machine-verification attempts at three per approval/mode, and stops at the first failed gate.
 - **`rebase_project.py <edit> --old-root <old> --new-root <new>`** — converts legacy absolute source/transcript/EDL paths after a project move. New manifests already use relative paths.
 
 An installed checkout also exposes these helpers through `video-use <command>`.
@@ -102,10 +102,10 @@ For animations, create `<edit>/animations/slot_<id>/` with `Bash` and spawn a su
 1. **Inventory.** For online sources, run `video-use ingest <url> --output-dir <videos_dir>/edit/downloads` first and retain its provenance manifest. Run `video-use inventory <videos_dir> --edit-dir <videos_dir>/edit --prune`; it recursively includes the downloads area, excludes generated edit outputs, ffprobes every source, and writes collision-safe portable IDs to `sources.json`. `transcribe_batch.py` uses the same discovery contract. `pack_transcripts.py` refuses missing/stale source transcripts and excludes orphans before producing `takes_packed.md`. Sample one or two `timeline_view`s for a visual first impression.
 2. **Pre-scan for problems.** One pass over `takes_packed.md` to note verbal slips, obvious mis-speaks, or phrasings to avoid. Plain list, feed into the editor brief.
 3. **Converse.** Describe what you see in plain English. Ask questions *shaped by the material*. Collect: content type, target length/aspect, aesthetic/brand direction, pacing feel, must-preserve moments, must-cut moments, animation and grade preferences, subtitle needs. Do not use a fixed checklist — the right questions are different every time.
-4. **Propose strategy.** 4–8 sentences: shape, take choices, cut direction, animation plan, grade direction, subtitle style, length estimate. **Wait for confirmation.**
+4. **Propose strategy.** Record the shape, take choices, cut direction, animation plan, grade direction, subtitle style, and length estimate in `strategy.json`. **Wait for confirmation**, then run `video-use project approve <edit> --approved-by <operator>` after `edl.json` exists. Any strategy/EDL change invalidates that receipt.
 5. **Execute.** Produce `edl.json` via the editor sub-agent brief. Run `validate_edl.py` and resolve every error before rendering. Drill into `timeline_view` at ambiguous moments. Build animations in parallel sub-agents. Apply grade per-segment. Compose via `render.py`.
 6. **Preview.** `render.py --preview`.
-7. **Self-eval (before showing the user).** Two passes, machine first.
+7. **Self-eval (before showing the user).** Two passes, machine first. After the machine-passing preview is visually accepted, run `video-use project review <edit> --reviewed-by <operator>`; final mode refuses an unreviewed or subsequently changed preview.
 
    **7a. `verify.py <edl.json> --rendered <out.mp4>`** — exits non-zero on failure and prints what broke and where. It checks the things that fail *silently*: duration against the EDL, A/V drift (audio drifting from video accumulates per cut and ends as lip-sync failure), black or single-colour frames at cut boundaries and at the head/tail, audio pops at boundaries (a missing 30ms fade, Rule 3), captions that never actually rendered or got covered (Rule 1), delivery spec against the EDL's `output` block, and integrated loudness.
 
@@ -115,7 +115,7 @@ For animations, create `<edit>/animations/slot_<id>/` with `Bash` and spawn a su
 
    If 7a fails: fix → re-render → re-verify. **Cap at 3 passes** — if issues remain after 3, flag them to the user rather than looping forever. Only present the preview once 7a passes and 7b looks right.
 
-   **Not every finding is a defect.** If a source ends on a fade to black with narration over it, the black frame is inherited intent, not a mistake. Record the decision in the EDL rather than ignoring the check — the finding stays visible as a warning, and the next edit still gets caught:
+   **Not every finding is a defect.** If a source ends on a fade to black with narration over it, the black frame is inherited intent, not a mistake. Record the decision in the EDL rather than ignoring the check — the finding stays visible as `accepted`, and the next edit still gets caught:
 
    ```json
    "accept": ["black_frame"]

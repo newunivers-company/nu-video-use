@@ -97,18 +97,25 @@ video-use experiment run /path/to/experiment --experiment-id stable-experiment-n
 
 For a stateful production run, use the project gate. The first invocation
 inventories, transcribes, and packs the dataset. If `edl.json` does not exist it
-stops with status `awaiting_edl`. After the edit is approved, rerun the same
-command: successful preparation stages are signature-checked and reused
-automatically, while changed source files invalidate only the affected work.
+stops with status `awaiting_edl`. Preview and final renders require a
+content-bound `approval.json` for both `strategy.json` and `edl.json`; modifying
+either file invalidates approval. Final additionally requires an unchanged,
+machine-passing preview and a named editorial-review receipt. Successful
+preparation stages remain signature-checked and reusable.
 
 ```bash
 video-use project run /path/to/videos \
   --edit-dir /path/to/videos/edit \
   --engine local --language ko --diarize --num-speakers 2
 
+video-use project approve /path/to/videos/edit --approved-by <operator>
 video-use project run /path/to/videos \
   --edit-dir /path/to/videos/edit \
   --engine local --language ko --diarize --num-speakers 2 --mode preview
+video-use project review /path/to/videos/edit --reviewed-by <operator>
+video-use project run /path/to/videos \
+  --edit-dir /path/to/videos/edit \
+  --engine local --language ko --mode final
 ```
 
 Renders use an edit-directory lock and a same-filesystem staging area. A failed
@@ -124,11 +131,15 @@ source IDs and transcript caches. Use `video-use rebase` only for legacy
 projects containing absolute paths.
 
 Copy `datasets/project-policy.example.json` to
-`<project>/dataset-policy.json` when rights, consent, retention, and hosted-ASR
-egress must be enforced. A `local_only` policy blocks the Scribe route. The
+`<project>/dataset-policy.json` before using hosted ASR. Scribe and `quality`
+fail closed when the policy is absent, and a `local_only` policy blocks them. The
 policy is enforced by both `project run` and direct `transcribe`/
 `transcribe-one` entry points; direct commands infer it from the edit directory
 or accept `--policy /path/to/dataset-policy.json` explicitly.
+An exceptional unmanaged upload requires both `--allow-unmanaged-egress` and a
+non-empty `--egress-reason`; the exception and reason are retained in project
+state. Local-only engines remain usable without a policy, with a warning that
+rights and retention were not machine-checked.
 `--engine quality` is also a hosted-egress route: it detects each source with
 WhisperX, then uses Scribe lexical text with local Qwen forced alignment for
 Japanese, Mandarin Chinese, and Korean. Other detected languages remain on
@@ -166,8 +177,9 @@ video-use asr-stability --profile release \
 
 The quality profile requires 90 verified-reference clips, complete JA/KO/ZH ×
 six-condition strata, P95 and worst-clip bounds, and per-stratum editability.
-The stability profile requires at least 75% exact normalized text, 100% cut
-topology, at most 0.5 percentage points of mean-CER drift, and at most four
+The stability profile requires three uniquely identified runs with identical
+clip sets and at least 18 common clips, at least 75% exact normalized text, 100%
+cut topology, at most 0.5 percentage points of mean-CER drift, and at most four
 points per clip. See `datasets/asr/README.md`.
 
 New transcript JSON normalizes provider language aliases to a stable primary
@@ -228,14 +240,28 @@ video-use archive-audit --verify
 video-use release-evidence --json /path/to/evidence-report.json
 ```
 
-`archive-audit --verify` re-hashes every NAS payload; the default metadata audit
-is faster. `release-evidence` additionally binds the required experiment IDs
-and tree hashes in `datasets/release-evidence.json` to that full audit. A
+`archive-audit --verify` enumerates and re-hashes every historical NAS snapshot,
+checks every snapshot stays inside its experiment collection, validates history
+links, and cross-checks the latest receipt and manifest hash. The default
+metadata audit applies the same identity/path checks without payload re-hashing.
+`release-evidence` can bind any verified historical `(experiment_id, tree_sha256)`
+in `datasets/release-evidence.json`; a newer snapshot does not erase older
+release evidence. A
 restore refuses to overwrite an existing directory and verifies
 both the NAS snapshot and every restored file before publishing the result:
 
 ```bash
 video-use restore-experiment <snapshot> /path/to/new-restore-directory
+```
+
+After package and NAS checks, create the final release attestation. It rejects
+stale artifact, lockfile, commit, release-version, evidence-manifest, report, or
+experiment-tree identities. ASR releases can require their quality and
+stability reports as additional hashed inputs.
+
+```bash
+video-use release-finalize --require-asr \
+  --quality-report <quality.json> --stability-report <stability.json>
 ```
 
 ## Tests

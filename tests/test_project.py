@@ -7,6 +7,14 @@ import project
 import pytest
 
 
+def approve(edit: Path, edl: Path):
+    strategy = edit / "strategy.json"
+    strategy.write_text('{"direction": "approved"}', encoding="utf-8")
+    return project.approve_project(
+        edit, strategy_path=strategy, edl_path=edl, approved_by="test-operator"
+    )
+
+
 def test_project_waits_for_edl_after_successful_preparation(tmp_path, monkeypatch):
     sources = tmp_path / "sources"
     sources.mkdir()
@@ -42,6 +50,7 @@ def test_project_finish_runs_every_machine_gate_in_order(tmp_path, monkeypatch):
     edit.mkdir()
     edl = edit / "edl.json"
     edl.write_text("{}", encoding="utf-8")
+    approve(edit, edl)
     commands = []
     def run(command):
         commands.append(command)
@@ -49,16 +58,38 @@ def test_project_finish_runs_every_machine_gate_in_order(tmp_path, monkeypatch):
             staged = Path(command[command.index("-o") + 1])
             staged.parent.mkdir(parents=True, exist_ok=True)
             staged.write_bytes(b"complete-render")
+        elif command[1].endswith("verify.py"):
+            report = Path(command[command.index("--json") + 1])
+            report.parent.mkdir(parents=True, exist_ok=True)
+            report.write_text('{"passed": true}', encoding="utf-8")
         return 0
 
     monkeypatch.setattr(project, "_run_command", run)
 
+    preview = project.run_project(
+        sources_dir=sources,
+        edit_dir=edit,
+        edl_path=edl,
+        output=edit / "preview.mp4",
+        engine="local",
+        skip_prepare=True,
+    )
+    assert preview["status"] == "passed_machine_gates"
+    review = project.review_project(
+        edit,
+        strategy_path=edit / "strategy.json",
+        edl_path=edl,
+        reviewed_by="test-reviewer",
+    )
+    assert review["reviewed_by"] == "test-reviewer"
+    commands.clear()
     state = project.run_project(
         sources_dir=sources,
         edit_dir=edit,
         edl_path=edl,
         output=edit / "final.mp4",
         mode="final",
+        engine="local",
         skip_prepare=True,
     )
 
@@ -80,6 +111,7 @@ def test_project_stops_at_first_failed_gate(tmp_path, monkeypatch):
     edit.mkdir()
     edl = edit / "edl.json"
     edl.write_text("{}", encoding="utf-8")
+    approve(edit, edl)
     monkeypatch.setattr(project, "_run_command", lambda command: 2)
 
     try:
@@ -88,6 +120,7 @@ def test_project_stops_at_first_failed_gate(tmp_path, monkeypatch):
             edit_dir=edit,
             edl_path=edl,
             output=edit / "preview.mp4",
+            engine="local",
             skip_prepare=True,
         )
     except project.ProjectRunError as exc:
@@ -152,6 +185,7 @@ def test_project_failure_preserves_previous_public_output(tmp_path, monkeypatch)
     edit.mkdir()
     edl = edit / "edl.json"
     edl.write_text("{}", encoding="utf-8")
+    approve(edit, edl)
     output = edit / "final.mp4"
     output.write_bytes(b"last-good")
 
@@ -169,9 +203,106 @@ def test_project_failure_preserves_previous_public_output(tmp_path, monkeypatch)
             edit_dir=edit,
             edl_path=edl,
             output=output,
+            engine="local",
             skip_prepare=True,
         )
 
     assert raised.value.stage == "render"
     assert output.read_bytes() == b"last-good"
     assert not list(edit.glob(".video-use-project-*"))
+
+
+def test_project_requires_content_bound_approval_and_invalidates_edl_changes(
+    tmp_path, monkeypatch
+):
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    edit = tmp_path / "edit"
+    edit.mkdir()
+    edl = edit / "edl.json"
+    edl.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(project, "_run_command", lambda command: 0)
+
+    missing = project.run_project(
+        sources_dir=sources,
+        edit_dir=edit,
+        edl_path=edl,
+        output=edit / "preview.mp4",
+        engine="local",
+        skip_prepare=True,
+    )
+    assert missing["status"] == "awaiting_approval"
+
+    approve(edit, edl)
+    edl.write_text('{"changed": true}', encoding="utf-8")
+    stale = project.run_project(
+        sources_dir=sources,
+        edit_dir=edit,
+        edl_path=edl,
+        output=edit / "preview.mp4",
+        engine="local",
+        skip_prepare=True,
+    )
+    assert stale["status"] == "awaiting_approval"
+    assert "stale" in stale["next_action"]
+
+
+def test_final_requires_passing_preview_for_same_approval(tmp_path, monkeypatch):
+    sources = tmp_path / "sources"
+    sources.mkdir()
+    edit = tmp_path / "edit"
+    edit.mkdir()
+    edl = edit / "edl.json"
+    edl.write_text("{}", encoding="utf-8")
+    approve(edit, edl)
+    monkeypatch.setattr(project, "_run_command", lambda command: 0)
+
+    state = project.run_project(
+        sources_dir=sources,
+        edit_dir=edit,
+        edl_path=edl,
+        output=edit / "final.mp4",
+        mode="final",
+        engine="local",
+        skip_prepare=True,
+    )
+
+    assert state["status"] == "awaiting_preview"
+    assert state["stages"] == []
+    assert "awaiting_preview" in (edit / "project.md").read_text(encoding="utf-8")
+
+
+def test_editorial_review_rejects_changed_preview(tmp_path):
+    edit = tmp_path / "edit"
+    edit.mkdir()
+    edl = edit / "edl.json"
+    edl.write_text("{}", encoding="utf-8")
+    approve(edit, edl)
+    output = edit / "preview.mp4"
+    report = edit / "verify/preview-report.json"
+    output.write_bytes(b"approved preview")
+    report.parent.mkdir()
+    report.write_text('{"passed": true}', encoding="utf-8")
+    approval_digest = project._file_digest(edit / project.APPROVAL_FILE)
+    edl_digest = project._file_digest(edl)
+    project.atomic_write_json(edit / project.LEDGER_FILE, {
+        "version": 1,
+        "verification_attempts": {},
+        "previews": {str(edl_digest): {
+            "passed": True,
+            "approval_sha256": approval_digest,
+            "output": str(output),
+            "output_sha256": project._file_digest(output),
+            "verify_report": str(report),
+            "verify_report_sha256": project._file_digest(report),
+        }},
+    })
+    output.write_bytes(b"changed after machine verification")
+
+    with pytest.raises(project.ProjectPolicyError, match="changed after publication"):
+        project.review_project(
+            edit,
+            strategy_path=edit / "strategy.json",
+            edl_path=edl,
+            reviewed_by="test-reviewer",
+        )

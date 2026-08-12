@@ -45,6 +45,7 @@ COMMANDS = {
     "render": "render.py",
     "release-check": "release_check.py",
     "release-evidence": "release_evidence.py",
+    "release-finalize": "release_finalize.py",
     "verify": "verify.py",
     "timeline": "timeline_view.py",
     "grade": "grade.py",

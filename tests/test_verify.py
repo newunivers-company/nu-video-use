@@ -256,7 +256,7 @@ def test_edl_can_accept_a_known_finding(edit_dir, landscape_clip, tmp_path):
 
     assert not any(f.check == "black_frame" and f.severity == "fail"
                    for f in rep2.findings), "인지 후에는 실패가 아니어야 한다"
-    assert any(f.check == "black_frame" and f.severity == "warn"
+    assert any(f.check == "black_frame" and f.severity == "accepted"
                for f in rep2.findings), "인지해도 흔적은 남아야 한다"
     # 인지는 그 점검에만 적용된다 — 다른 결함까지 덮으면 안 된다.
     others_before = {f.check for f in rep.findings

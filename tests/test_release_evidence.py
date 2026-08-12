@@ -40,11 +40,57 @@ def test_evidence_passes_only_for_verified_matching_snapshots():
                 "tree_sha256": tree,
                 "snapshot": "/nas/quality/snapshot",
                 "payload_verified": True,
+                "snapshots": [{
+                    "tree_sha256": tree,
+                    "snapshot": "/nas/quality/snapshot",
+                    "payload_verified": True,
+                }],
             }],
         },
     )
     assert report["passed"]
     assert report["checked"][0]["experiment_id"] == "quality"
+
+
+def test_evidence_can_pin_a_verified_historical_tree():
+    old_tree = "a" * 64
+    new_tree = "b" * 64
+    report = release_evidence.assess_evidence(
+        {
+            "version": 1,
+            "release": "0.3.0",
+            "experiments": [{"experiment_id": "quality", "tree_sha256": old_tree}],
+        },
+        {
+            "issues": [],
+            "experiments": [{
+                "experiment_id": "quality",
+                "tree_sha256": new_tree,
+                "payload_verified": True,
+                "snapshots": [
+                    {"tree_sha256": old_tree, "payload_verified": True, "snapshot": "/old"},
+                    {"tree_sha256": new_tree, "payload_verified": True, "snapshot": "/new"},
+                ],
+            }],
+        },
+        expected_release="0.3.0",
+    )
+
+    assert report["passed"]
+    assert report["checked"][0]["snapshot"] == "/old"
+
+
+def test_evidence_rejects_release_mismatch():
+    report = release_evidence.assess_evidence(
+        {"version": 1, "release": "0.2.0", "experiments": []},
+        {"issues": [], "experiments": []},
+        expected_release="0.3.0",
+    )
+
+    assert not report["passed"]
+    assert report["issues"] == [{
+        "code": "release_mismatch", "expected": "0.3.0", "actual": "0.2.0",
+    }]
 
 
 def test_evidence_rejects_audit_issues_missing_and_mismatched_experiments():

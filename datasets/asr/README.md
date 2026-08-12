@@ -73,14 +73,19 @@ therefore not enough to satisfy the regression contract.
 Compare fresh repeated runs after each constituent report passes:
 
 ```bash
-video-use asr-stability \
+video-use asr-stability --profile release \
   --run baseline /data/baseline/report.json /data/baseline/transcripts \
   --run repeat-2 /data/repeat-2/report.json /data/repeat-2/transcripts \
   --run repeat-3 /data/repeat-3/report.json /data/repeat-3/transcripts \
   --json /data/stability-report.json
 ```
 
-The default stability gate requires 70% normalized lexical identity, 100% cut
+The release gate additionally requires three independently identified runs,
+identical clip sets, and at least 18 common clips; duplicated report/transcript
+trees fail. Its quality thresholds require 75% normalized lexical identity,
+100% cut topology identity, at most 0.5 percentage points of mean-CER drift,
+and at most four points of per-clip drift. The default stability gate requires
+70% normalized lexical identity, 100% cut
 topology identity, at most one percentage point of mean-CER drift, at most five
 points of per-clip CER drift, and passing quality gates in every run. It also
 records provider duration, latency, retries, timestamp repairs, and cost only

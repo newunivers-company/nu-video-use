@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 import data_policy
+import pytest
 
 
 def _write(tmp_path, **overrides):
@@ -61,3 +62,25 @@ def test_require_policy_raises_before_hosted_processing(tmp_path):
         assert "uploads audio" in str(exc)
     else:
         raise AssertionError("local_only policy did not block hosted processing")
+
+
+def test_hosted_egress_requires_policy_or_audited_exception():
+    with pytest.raises(data_policy.DataPolicyError, match="requires dataset-policy"):
+        data_policy.require_data_policy(None, engine="scribe")
+    with pytest.raises(data_policy.DataPolicyError, match="egress-reason"):
+        data_policy.require_data_policy(
+            None, engine="quality", allow_unmanaged_egress=True
+        )
+
+    report = data_policy.require_data_policy(
+        None,
+        engine="scribe",
+        allow_unmanaged_egress=True,
+        unmanaged_reason="operator approved public-domain benchmark audio",
+    )
+    assert report["exception"] == "unmanaged_egress"
+    assert report["passed"] is True
+
+
+def test_local_route_remains_available_without_policy():
+    assert data_policy.require_data_policy(None, engine="local") is None

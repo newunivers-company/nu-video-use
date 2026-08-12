@@ -307,6 +307,12 @@ def main() -> None:
         help="dataset-policy.json; inferred from the project root when present",
     )
     ap.add_argument(
+        "--allow-unmanaged-egress",
+        action="store_true",
+        help="Exception: allow hosted ASR without a policy; requires --egress-reason",
+    )
+    ap.add_argument("--egress-reason", default=None)
+    ap.add_argument(
         "--language",
         type=str,
         default=None,
@@ -332,7 +338,12 @@ def main() -> None:
     edit_dir = (args.edit_dir or (video.parent / "edit")).resolve()
     policy_path = resolve_data_policy_path(args.policy, edit_dir)
     try:
-        require_data_policy(policy_path, engine="scribe")
+        require_data_policy(
+            policy_path,
+            engine="scribe",
+            allow_unmanaged_egress=args.allow_unmanaged_egress,
+            unmanaged_reason=args.egress_reason,
+        )
     except DataPolicyError as exc:
         sys.exit(f"data policy failed: {exc}")
     api_key = load_api_key()

@@ -97,6 +97,14 @@ def base_checks(
                 "aggregate coverage >=65%",
                 (uv, "run", "coverage", "report", "--fail-under=65"),
             ),
+            CheckSpec(
+                "coverage JSON",
+                (uv, "run", "coverage", "json", "-o", "dist/coverage.json"),
+            ),
+            CheckSpec(
+                "critical module coverage floors",
+                (uv, "run", "python", "helpers/coverage_gate.py", "dist/coverage.json"),
+            ),
         ])
     if not skip_build:
         checks.append(CheckSpec("package build", (uv, "build", "--clear")))
@@ -301,6 +309,7 @@ def wheel_checks(uv: str, wheel: Path, version: str, venv: Path) -> list[CheckSp
         "helpers.ingest, helpers.inventory, "
         "helpers.archive_audit, helpers.archive_experiment, helpers.experiment, "
         "helpers.project, helpers.rebase_project, helpers.release_evidence, "
+        "helpers.release_finalize, "
         "helpers.restore_experiment, "
         "helpers.transcribe, helpers.video_use; "
         f"assert version('video-use') == {version!r}; "
@@ -327,6 +336,7 @@ def wheel_checks(uv: str, wheel: Path, version: str, venv: Path) -> list[CheckSp
         CheckSpec("wheel project CLI", (str(cli), "project", "--help")),
         CheckSpec("wheel rebase CLI", (str(cli), "rebase", "--help")),
         CheckSpec("wheel release evidence CLI", (str(cli), "release-evidence", "--help")),
+        CheckSpec("wheel release finalize CLI", (str(cli), "release-finalize", "--help")),
         CheckSpec("wheel ASR dataset CLI", (str(cli), "asr-dataset", "--help")),
         CheckSpec(
             "wheel ASR quality expansion CLI",
@@ -340,7 +350,32 @@ def wheel_checks(uv: str, wheel: Path, version: str, venv: Path) -> list[CheckSp
     ]
 
 
-def parser() -> argparse.ArgumentParser:
+def sdist_checks(uv: str, sdist: Path, version: str, venv: Path) -> list[CheckSpec]:
+    """Prove the normalized source archive still builds and installs cleanly."""
+
+    if sys.platform == "win32":
+        python = venv / "Scripts" / "python.exe"
+        cli = venv / "Scripts" / "video-use.exe"
+    else:
+        python = venv / "bin" / "python"
+        cli = venv / "bin" / "video-use"
+    probe = (
+        "from importlib.metadata import version; "
+        "import helpers.release_finalize; "
+        f"assert version('video-use') == {version!r}"
+    )
+    return [
+        CheckSpec("clean sdist venv", (uv, "venv", "--python", sys.executable, str(venv))),
+        CheckSpec(
+            "install normalized sdist",
+            (uv, "pip", "install", "--link-mode", "copy", "--python", str(python), str(sdist)),
+        ),
+        CheckSpec("sdist imports", (str(python), "-c", probe)),
+        CheckSpec("sdist version", (str(cli), "version")),
+    ]
+
+
+def parser() -> argparse.ArgumentParser:  # pragma: no cover - clean-wheel CLI smoke
     ap = argparse.ArgumentParser(description="Run the complete local release gate")
     ap.add_argument("--skip-e2e", action="store_true", help="Skip real ffmpeg renders")
     ap.add_argument("--skip-build", action="store_true", help="Skip package and wheel checks")
@@ -351,7 +386,7 @@ def parser() -> argparse.ArgumentParser:
     return ap
 
 
-def main() -> None:
+def main() -> None:  # pragma: no cover - exercised by the complete release gate
     args = parser().parse_args()
     repo_root = args.repo_root.expanduser().resolve()
     if not (repo_root / "pyproject.toml").is_file() or not (repo_root / "tests").is_dir():
@@ -405,6 +440,13 @@ def main() -> None:
                     capture=args.json,
                     keep_going=args.keep_going,
                 )
+                if all(result.passed for result in clean_results):
+                    clean_results.extend(run_checks(
+                        sdist_checks(uv, sdist, version, Path(temp_dir) / "sdist-venv"),
+                        repo_root,
+                        capture=args.json,
+                        keep_going=args.keep_going,
+                    ))
             results.extend(clean_results)
         passed = all(result.passed for result in results)
         if passed and not changes:

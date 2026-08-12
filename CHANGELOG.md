@@ -4,6 +4,19 @@ This project follows Semantic Versioning. Dates use ISO 8601.
 
 ## 0.3.0 — 2026-08-12
 
+- Verify every historical NAS snapshot, reject collection escapes and forged
+  latest pointers, link new snapshot history, and allow release evidence to pin
+  an exact historical experiment tree.
+- Add commit/artifact/evidence-bound `release-finalize` attestations, normalized
+  sdist install checks, and ratcheted coverage floors for critical modules.
+- Enforce three unique, identical-set, 18-clip runs in the ASR release stability
+  profile instead of relying on operator convention.
+- Add strategy/EDL hash approvals, explicit editorial preview review, final-mode
+  state transitions, three-attempt verification limits, and atomic project
+  memory records.
+- Make hosted ASR policy fail closed by default and represent unavailable render
+  measurements as `inconclusive`, which blocks final verification.
+
 - Add release-grade ASR profiles with verified-reference, P95, complete
   language/condition-stratum, per-stratum editability, and three-run stability
   gates; score hallucinated repetition as excess over the best verified

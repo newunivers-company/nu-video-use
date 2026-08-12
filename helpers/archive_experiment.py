@@ -18,7 +18,8 @@ from typing import Any
 
 ARCHIVE_DOCUMENT_TYPE = "nu_video_use_experiment_archive"
 RECEIPT_DOCUMENT_TYPE = "nu_video_use_experiment_archive_receipt"
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
+SUPPORTED_SCHEMA_VERSIONS = {"1.0", SCHEMA_VERSION}
 ARCHIVE_MANIFEST = "archive-manifest.json"
 LOCAL_RECEIPT = Path(".nas-archive/latest.json")
 EXCLUDED_TOP_LEVEL_NAMES = {LOCAL_RECEIPT.parts[0]}
@@ -158,8 +159,26 @@ def verify_snapshot(snapshot: Path, *, expected_tree_sha256: str | None = None) 
         raise ArchiveError(f"{manifest_path}: archive manifest must be an object")
     if manifest.get("document_type") != ARCHIVE_DOCUMENT_TYPE:
         raise ArchiveError(f"{manifest_path}: invalid document_type")
-    if manifest.get("schema_version") != SCHEMA_VERSION:
+    if manifest.get("schema_version") not in SUPPORTED_SCHEMA_VERSIONS:
         raise ArchiveError(f"{manifest_path}: invalid schema_version")
+    archive_id = manifest.get("archive_id")
+    staging_name = (
+        isinstance(archive_id, str)
+        and snapshot.name.startswith(f".staging-{archive_id}-")
+    )
+    if not isinstance(archive_id, str) or (archive_id != snapshot.name and not staging_name):
+        raise ArchiveError(f"{manifest_path}: archive_id does not match snapshot directory")
+    experiment_id = manifest.get("experiment_id")
+    if not isinstance(experiment_id, str):
+        raise ArchiveError(f"{manifest_path}: experiment_id is missing")
+    _validate_experiment_id(experiment_id)
+    previous_tree = manifest.get("previous_tree_sha256")
+    if previous_tree is not None and (
+        not isinstance(previous_tree, str)
+        or len(previous_tree) != 64
+        or any(character not in "0123456789abcdef" for character in previous_tree)
+    ):
+        raise ArchiveError(f"{manifest_path}: previous_tree_sha256 is invalid")
     files = manifest.get("files")
     if not isinstance(files, list) or not files:
         raise ArchiveError(f"{manifest_path}: files must be a non-empty array")
@@ -232,6 +251,26 @@ def _existing_snapshot(experiment_dir: Path, tree_sha256: str) -> Path | None:
         if candidate.is_dir() and not candidate.is_symlink() and candidate.name.endswith(suffix):
             verify_snapshot(candidate, expected_tree_sha256=tree_sha256)
             return candidate
+    return None
+
+
+def _previous_tree_sha256(experiment_dir: Path) -> str | None:
+    """Return the newest complete snapshot identity for the manifest history link."""
+
+    snapshots = experiment_dir / "snapshots"
+    if not snapshots.is_dir():
+        return None
+    for candidate in sorted(snapshots.iterdir(), reverse=True):
+        if candidate.name.startswith(".staging-") or candidate.is_symlink():
+            continue
+        if not candidate.is_dir():
+            continue
+        manifest = load_json(candidate / ARCHIVE_MANIFEST)
+        if not isinstance(manifest, dict):
+            continue
+        tree = manifest.get("tree_sha256")
+        if isinstance(tree, str) and len(tree) == 64:
+            return tree
     return None
 
 
@@ -323,6 +362,7 @@ def archive_experiment(
         "archived_at": _now(),
         "source_root": str(source_root),
         "source_name": source_root.name,
+        "previous_tree_sha256": _previous_tree_sha256(experiment_dir),
         "tree_sha256": tree_sha256,
         "file_count": len(files),
         "total_bytes": sum(record["size"] for record in files),
@@ -361,7 +401,7 @@ def archive_experiment(
     )
 
 
-def parser() -> argparse.ArgumentParser:
+def parser() -> argparse.ArgumentParser:  # pragma: no cover - clean-wheel CLI smoke
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("source", nargs="?", type=Path, help="Experiment directory to snapshot")
     ap.add_argument(
@@ -394,7 +434,7 @@ def parser() -> argparse.ArgumentParser:
     return ap
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> int:  # pragma: no cover - clean-wheel CLI smoke
     args = parser().parse_args(argv)
     try:
         if args.verify is not None:

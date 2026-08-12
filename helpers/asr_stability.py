@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -14,12 +15,22 @@ except ImportError:
 
 STABILITY_PROFILES = {
     "standard": {
+        "min_runs": 2,
+        "min_common_clips": 1,
+        "require_identical_clip_sets": False,
+        "require_unique_run_identity": False,
+        "require_quality_profile": None,
         "min_text_stability": 0.70,
         "min_cut_stability": 1.0,
         "max_mean_cer_range": 0.01,
         "max_clip_cer_range": 0.05,
     },
     "release": {
+        "min_runs": 3,
+        "min_common_clips": 18,
+        "require_identical_clip_sets": True,
+        "require_unique_run_identity": True,
+        "require_quality_profile": "release",
         "min_text_stability": 0.75,
         "min_cut_stability": 1.0,
         "max_mean_cer_range": 0.005,
@@ -35,9 +46,33 @@ def _load(path: Path) -> dict:
     return payload
 
 
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _tree_sha256(path: Path) -> str:
+    rows = [
+        {"path": file.relative_to(path).as_posix(), "sha256": _file_sha256(file)}
+        for file in sorted(path.rglob("*"))
+        if file.is_file() and not file.is_symlink()
+    ]
+    return hashlib.sha256(
+        json.dumps(rows, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
 def analyze(
     runs: list[tuple[str, Path, Path]],
     *,
+    min_runs: int = 2,
+    min_common_clips: int = 1,
+    require_identical_clip_sets: bool = False,
+    require_unique_run_identity: bool = False,
+    require_quality_profile: str | None = None,
     min_text_stability: float = 0.70,
     min_cut_stability: float = 1.0,
     max_mean_cer_range: float = 0.01,
@@ -51,7 +86,14 @@ def analyze(
 
     run_payloads = []
     clip_sets = []
+    input_locations: set[tuple[str, str]] = set()
     for label, report_path, transcripts in runs:
+        report_path = report_path.expanduser().resolve()
+        transcripts = transcripts.expanduser().resolve()
+        location = (str(report_path), str(transcripts))
+        if location in input_locations:
+            raise ValueError("the same report/transcript location cannot be reused as two runs")
+        input_locations.add(location)
         report = _load(report_path)
         rows = {
             str(row["clip"]): row
@@ -93,10 +135,14 @@ def analyze(
             "label": label,
             "report_path": str(report_path.resolve()),
             "transcripts": str(transcripts.resolve()),
+            "report_sha256": _file_sha256(report_path),
+            "transcripts_tree_sha256": _tree_sha256(transcripts),
+            "clip_count": len(rows),
             "rows": rows,
             "lexical": lexical,
             "summary": report.get("summary", {}),
             "gate_passed": report.get("gate", {}).get("passed"),
+            "quality_profile": report.get("profile"),
             "telemetry": {
                 "hosted_calls": len(provider),
                 "submitted_audio_s": round(sum(
@@ -154,6 +200,28 @@ def analyze(
     observed_max_clip_range = max(row["cer_range"] for row in per_clip)
     quality_gates_passed = all(run["gate_passed"] is True for run in run_payloads)
     issues = []
+    if len(runs) < min_runs:
+        issues.append(f"run count {len(runs)} is below {min_runs}")
+    if len(common) < min_common_clips:
+        issues.append(f"common clip count {len(common)} is below {min_common_clips}")
+    if require_identical_clip_sets and any(clip_set != clip_sets[0] for clip_set in clip_sets[1:]):
+        issues.append("constituent runs do not contain identical clip sets")
+    run_identities = {
+        (run["report_sha256"], run["transcripts_tree_sha256"])
+        for run in run_payloads
+    }
+    if require_unique_run_identity and len(run_identities) != len(run_payloads):
+        issues.append("one or more constituent runs reuse identical report/transcript evidence")
+    if require_quality_profile is not None:
+        wrong_profiles = [
+            run["label"] for run in run_payloads
+            if run.get("quality_profile") != require_quality_profile
+        ]
+        if wrong_profiles:
+            issues.append(
+                f"constituent runs are not {require_quality_profile!r} quality reports: "
+                + ", ".join(wrong_profiles)
+            )
     if text_stability_rate < min_text_stability:
         issues.append(
             f"normalized text stability {text_stability_rate:.1%} is below "
@@ -196,6 +264,11 @@ def analyze(
                 "min_cut_stability": min_cut_stability,
                 "max_mean_cer_range": max_mean_cer_range,
                 "max_clip_cer_range": max_clip_cer_range,
+                "min_runs": min_runs,
+                "min_common_clips": min_common_clips,
+                "require_identical_clip_sets": require_identical_clip_sets,
+                "require_unique_run_identity": require_unique_run_identity,
+                "require_quality_profile": require_quality_profile,
             },
         },
         "runs": public_runs,
@@ -203,7 +276,7 @@ def analyze(
     }
 
 
-def main() -> None:
+def main() -> None:  # pragma: no cover - clean-wheel CLI smoke
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--run",
@@ -216,6 +289,15 @@ def main() -> None:
     parser.add_argument(
         "--profile", choices=sorted(STABILITY_PROFILES), default="standard"
     )
+    parser.add_argument("--min-runs", type=int)
+    parser.add_argument("--min-common-clips", type=int)
+    parser.add_argument(
+        "--require-identical-clip-sets", action=argparse.BooleanOptionalAction, default=None
+    )
+    parser.add_argument(
+        "--require-unique-run-identity", action=argparse.BooleanOptionalAction, default=None
+    )
+    parser.add_argument("--require-quality-profile", default=None)
     parser.add_argument("--min-text-stability", type=float)
     parser.add_argument("--min-cut-stability", type=float)
     parser.add_argument("--max-mean-cer-range", type=float)

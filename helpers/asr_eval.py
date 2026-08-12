@@ -1139,6 +1139,9 @@ def main() -> None:
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps({
+            "document_type": "nu_video_use_asr_quality_report",
+            "schema_version": "1.0",
+            "profile": args.profile,
             "rows": rows, "summary": s, "reference": about,
             "reference_coverage": reference_coverage(args.reference),
             "reference_issues": reference_issues, "gate": gate,
