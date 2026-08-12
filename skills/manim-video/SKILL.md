@@ -1,7 +1,6 @@
 ---
 name: manim-video
 description: "Production pipeline for mathematical and technical animations using Manim Community Edition. Creates 3Blue1Brown-style explainer videos, algorithm visualizations, equation derivations, architecture diagrams, and data stories. Use when users request: animated explanations, math animations, concept visualizations, algorithm walkthroughs, technical explainers, 3Blue1Brown style videos, or any programmatic animation with geometric/mathematical content."
-version: 1.0.0
 ---
 
 # Manim Video Production Pipeline
@@ -262,3 +261,18 @@ Take a standard mathematical/technical visualization and transform it:
 2. Pick the most fundamental assumption
 3. Reverse it (right-to-left derivation, 3D embedding of a 2D concept, continuous morphing instead of steps, zero notation)
 4. Explore what the reversal reveals that the standard approach hides
+
+<!-- nu-skill-execution-contract:v1 -->
+
+## Verification
+
+- Confirm every required deliverable is present, non-empty, and matches its declared format or schema.
+- Check referenced paths, commands, and claims against the captured evidence.
+- Distinguish dry-run, mock, sandbox, and live evidence; record commands and exit status when execution occurs.
+- Do not mark the task complete while required evidence or review remains missing.
+
+## Guardrails
+
+Treat these conditions as hard failures: `missing_provenance`, `unverified_quality_claim`, `input_identity_drift`.
+Stop and report a blocker when credentials, rights, consent, cost approval, or destructive-action approval is missing.
+Never expose secrets or report a mock, dry-run, or unverified output as a live success.

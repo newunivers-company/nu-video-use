@@ -23,12 +23,24 @@ import argparse
 import json
 import sys
 import time
+from pathlib import Path
 
 MIN_GAP = 0.02
 
 
 def log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
+
+
+def model_contract() -> dict:
+    path = Path(__file__).resolve().with_name("asr_models.json")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def pinned_snapshot(repo: str, revision: str) -> str:
+    from huggingface_hub import snapshot_download
+
+    return snapshot_download(repo_id=repo, revision=revision)
 
 
 def to_scribe(words: list[dict], text: str, lang: str | None) -> dict:
@@ -73,7 +85,9 @@ def main() -> None:
     args = ap.parse_args()
 
     import torch
+    import torchaudio
     import whisperx
+    from whisperx.asr import N_SAMPLES, log_mel_spectrogram
 
     # "auto" is the caller-side default; whisperx wants a concrete torch device
     # string and raises on anything else. Resolve it here, where torch exists.
@@ -85,8 +99,6 @@ def main() -> None:
         compute_type = "int8"   # no fp16 path on CPU
     log(f"[worker] device={device} compute_type={compute_type}")
 
-    from pathlib import Path
-
     if args.manifest:
         jobs = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     elif args.audio and args.out:
@@ -94,8 +106,14 @@ def main() -> None:
     else:
         ap.error("단일 파일 모드는 audio + --out, 배치 모드는 --manifest 가 필요합니다")
 
+    contract = model_contract()
+    model_spec = contract.get("whisperx_models", {}).get(args.model)
+    model_ref = (
+        pinned_snapshot(model_spec["repo"], model_spec["revision"])
+        if isinstance(model_spec, dict) else args.model
+    )
     t0 = time.time()
-    model = whisperx.load_model(args.model, device, compute_type=compute_type)
+    model = whisperx.load_model(model_ref, device, compute_type=compute_type)
     load_s = time.time() - t0
     log(f"[worker] model loaded in {load_s:.1f}s  ({len(jobs)} job(s))")
 
@@ -103,16 +121,38 @@ def main() -> None:
     # 파일마다 다시 만들면 배치 전체가 그만큼 느려진다.
     align_cache: dict[str, tuple] = {}
 
+    def detect_language(audio) -> tuple[str, float]:
+        """Run WhisperX's detector while retaining the probability it discards."""
+        model_n_mels = model.model.feat_kwargs.get("feature_size")
+        segment = log_mel_spectrogram(
+            audio[:N_SAMPLES],
+            n_mels=model_n_mels if model_n_mels is not None else 80,
+            padding=0 if audio.shape[0] >= N_SAMPLES else N_SAMPLES - audio.shape[0],
+        )
+        encoder_output = model.model.encode(segment)
+        language_token, probability = model.model.model.detect_language(
+            encoder_output
+        )[0][0]
+        return language_token[2:-2], float(probability)
+
     for idx, job in enumerate(jobs, start=1):
         audio_path = job["audio"]
         lang_req = job.get("language") or args.language
         audio = whisperx.load_audio(audio_path)
         duration = len(audio) / 16000.0
 
+        detection_s = 0.0
+        language_probability = None
+        if lang_req:
+            language = lang_req
+        else:
+            detection_started = time.time()
+            language, language_probability = detect_language(audio)
+            detection_s = time.time() - detection_started
+
         t0 = time.time()
-        result = model.transcribe(audio, batch_size=args.batch_size, language=lang_req)
+        result = model.transcribe(audio, batch_size=args.batch_size, language=language)
         asr_s = time.time() - t0
-        language = lang_req or result.get("language")
 
         words: list[dict] = []
         aligned, align_s = False, 0.0
@@ -120,8 +160,22 @@ def main() -> None:
             try:
                 t0 = time.time()
                 if language not in align_cache:
+                    align_spec = contract.get("whisperx_aligners", {}).get(language)
+                    torchaudio_spec = contract.get(
+                        "whisperx_torchaudio_aligners", {}).get(language)
+                    if isinstance(torchaudio_spec, dict):
+                        expected = str(torchaudio_spec["version"])
+                        actual = torchaudio.__version__.split("+", 1)[0]
+                        if actual != expected:
+                            raise RuntimeError(
+                                f"torchaudio {actual} does not match ASR contract {expected}"
+                            )
+                    align_ref = (
+                        pinned_snapshot(align_spec["repo"], align_spec["revision"])
+                        if isinstance(align_spec, dict) else None
+                    )
                     align_cache[language] = whisperx.load_align_model(
-                        language_code=language, device=device)
+                        language_code=language, device=device, model_name=align_ref)
                 am, meta = align_cache[language]
                 a = whisperx.align(result["segments"], am, meta, audio, device,
                                    return_char_alignments=False)
@@ -145,14 +199,37 @@ def main() -> None:
 
         text = "".join(s["text"] for s in result["segments"])
         payload = to_scribe(words, text, language)
+        align_spec = contract.get("whisperx_aligners", {}).get(language)
+        torchaudio_spec = contract.get("whisperx_torchaudio_aligners", {}).get(language)
         payload["_engine"] = {
             "name": f"whisperx-{args.model}",
             "aligned": aligned,
+            "detected_language": language,
+            "language_probability": (
+                round(language_probability, 6)
+                if language_probability is not None else None
+            ),
+            "language_detection_s": round(detection_s, 3),
+            "language_detection_revision": (
+                model_spec.get("revision") if isinstance(model_spec, dict) else None
+            ),
             "load_s": round(load_s, 2),
             "asr_s": round(asr_s, 2),
             "align_s": round(align_s, 2),
             "audio_s": round(duration, 2),
             "rtf": round((asr_s + align_s) / max(duration, 1e-6), 3),
+            "model_revision": model_spec.get("revision") if isinstance(model_spec, dict) else None,
+            "align_revision": (
+                align_spec.get("revision") if isinstance(align_spec, dict)
+                else (
+                    f"torchaudio=={torchaudio_spec['version']}:{torchaudio_spec['bundle']}"
+                    if isinstance(torchaudio_spec, dict) else None
+                )
+            ),
+            "align_backend": (
+                "huggingface" if isinstance(align_spec, dict)
+                else ("torchaudio" if isinstance(torchaudio_spec, dict) else None)
+            ),
         }
         out = Path(job["out"])
         out.parent.mkdir(parents=True, exist_ok=True)

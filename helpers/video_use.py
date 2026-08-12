@@ -7,6 +7,7 @@ command without coupling the helpers into a long-running service.
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
 import os
@@ -26,18 +27,32 @@ HELPERS = Path(__file__).resolve().parent
 REPO_ROOT = HELPERS.parent
 
 COMMANDS = {
+    "archive-audit": "archive_audit.py",
+    "archive-experiment": "archive_experiment.py",
+    "experiment": "experiment.py",
     "ingest": "ingest.py",
+    "inventory": "inventory.py",
     "transcribe": "transcribe_batch.py",
     "transcribe-one": "transcribe.py",
     "asr-local": "asr_local.py",
     "asr-eval": "asr_eval.py",
+    "asr-dataset": "asr_dataset.py",
+    "asr-quality-expansion": "asr_quality_expansion.py",
+    "asr-regression": "asr_eval.py",
+    "asr-stability": "asr_stability.py",
     "pack": "pack_transcripts.py",
     "validate": "validate_edl.py",
     "render": "render.py",
+    "release-check": "release_check.py",
     "verify": "verify.py",
     "timeline": "timeline_view.py",
     "grade": "grade.py",
+    "project": "project.py",
+    "rebase": "rebase_project.py",
+    "restore-experiment": "restore_experiment.py",
 }
+
+MIN_FREE_DISK_BYTES = 10 * 1024 ** 3
 
 
 def _tool_version(command: str) -> str | None:
@@ -61,7 +76,50 @@ def _has_api_key() -> bool:
     return bool(load_env_value("ELEVENLABS_API_KEY", repo_root=REPO_ROOT))
 
 
-def doctor() -> tuple[dict, bool]:
+def _command_text(command: list[str], timeout: int = 15) -> str | None:
+    try:
+        proc = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return (proc.stdout or "") + (proc.stderr or "")
+
+
+def _ffmpeg_capabilities() -> dict[str, bool]:
+    filters = _command_text(["ffmpeg", "-hide_banner", "-filters"]) or ""
+    encoders = _command_text(["ffmpeg", "-hide_banner", "-encoders"]) or ""
+    return {
+        "filter_subtitles": " subtitles " in filters,
+        "filter_overlay": " overlay " in filters,
+        "filter_loudnorm": " loudnorm " in filters,
+        "filter_zscale": " zscale " in filters,
+        "filter_tonemap": " tonemap " in filters,
+        "filter_crop": " crop " in filters,
+        "filter_atempo": " atempo " in filters,
+        "filter_amix": " amix " in filters,
+        "filter_alimiter": " alimiter " in filters,
+        "filter_xfade": " xfade " in filters,
+        "filter_acrossfade": " acrossfade " in filters,
+        "encoder_libx264": " libx264 " in encoders,
+        "encoder_aac": " aac " in encoders,
+    }
+
+
+def _deep_asr_probe(python: Path, modules: list[str]) -> dict:
+    if not python.is_file():
+        return {"available": False, "passed": None, "detail": "not installed"}
+    imports = "; ".join(f"import {module}" for module in modules)
+    code = f"{imports}; import torch; print(torch.__version__, torch.cuda.is_available())"
+    output = _command_text([str(python), "-c", code], timeout=30)
+    return {
+        "available": True,
+        "passed": output is not None,
+        "detail": output.strip().splitlines()[-1] if output else "import/CUDA probe failed",
+    }
+
+
+def doctor(*, deep: bool = False, project_dir: Path | None = None) -> tuple[dict, bool]:
     required_commands = {name: _tool_version(name) for name in ("ffmpeg", "ffprobe")}
     required_packages = {
         name: importlib.util.find_spec(module) is not None
@@ -83,6 +141,31 @@ def doctor() -> tuple[dict, bool]:
             str(Path.home() / "asr-lab/envs/qwen/bin/python"),
         )
     ).expanduser()
+    disk_path = (project_dir or Path.cwd()).expanduser().resolve()
+    try:
+        disk = shutil.disk_usage(disk_path)
+        disk_report = {
+            "path": str(disk_path),
+            "free_bytes": disk.free,
+            "free_gib": round(disk.free / 1024 ** 3, 1),
+            "minimum_gib": round(MIN_FREE_DISK_BYTES / 1024 ** 3, 1),
+            "passed": disk.free >= MIN_FREE_DISK_BYTES,
+        }
+    except OSError as exc:
+        disk_report = {
+            "path": str(disk_path), "free_bytes": None, "free_gib": None,
+            "minimum_gib": round(MIN_FREE_DISK_BYTES / 1024 ** 3, 1),
+            "passed": False, "error": str(exc),
+        }
+
+    capabilities = _ffmpeg_capabilities() if all(required_commands.values()) else {}
+    deep_asr = None
+    if deep:
+        deep_asr = {
+            "whisperx": _deep_asr_probe(whisperx, ["whisperx"]),
+            "qwen": _deep_asr_probe(qwen, ["transformers", "speechbrain"]),
+        }
+
     report = {
         "python": sys.version.split()[0],
         "required_commands": required_commands,
@@ -92,9 +175,24 @@ def doctor() -> tuple[dict, bool]:
             "whisperx_python": str(whisperx) if whisperx.is_file() else None,
             "qwen_python": str(qwen) if qwen.is_file() else None,
         },
+        "ffmpeg_capabilities": capabilities,
+        "storage": disk_report,
+        "deep": deep,
+        "deep_local_asr": deep_asr,
         "optional_commands": optional_commands,
     }
-    healthy = all(required_commands.values()) and all(required_packages.values())
+    deep_failures = (
+        deep_asr is not None
+        and any(item["available"] and not item["passed"] for item in deep_asr.values())
+    )
+    healthy = (
+        all(required_commands.values())
+        and all(required_packages.values())
+        and bool(capabilities)
+        and all(capabilities.values())
+        and disk_report["passed"]
+        and not deep_failures
+    )
     return report, healthy
 
 
@@ -106,10 +204,19 @@ def _print_doctor(report: dict, healthy: bool) -> None:
     for name, value in report["required_packages"].items():
         print(f"  Python package {name}: {'OK' if value else 'MISSING'}")
     print(f"  ElevenLabs: {report['elevenlabs_key']}")
+    for name, value in report["ffmpeg_capabilities"].items():
+        print(f"  ffmpeg {name}: {'OK' if value else 'MISSING'}")
+    storage = report["storage"]
+    print(f"  storage: {storage.get('free_gib')} GiB free at {storage['path']} "
+          f"({'OK' if storage['passed'] else 'LOW'})")
     for name, value in report["local_asr"].items():
         print(f"  {name}: {value or 'not installed'}")
     for name, value in report["optional_commands"].items():
         print(f"  optional {name}: {value or 'not installed'}")
+    if report.get("deep_local_asr"):
+        for name, value in report["deep_local_asr"].items():
+            status = "OK" if value["passed"] else ("SKIP" if not value["available"] else "FAIL")
+            print(f"  deep {name}: {status} — {value['detail']}")
 
 
 def _usage() -> str:
@@ -138,8 +245,14 @@ def main() -> None:
             print("0+unknown")
         return
     if command == "doctor":
-        report, healthy = doctor()
-        if "--json" in args:
+        doctor_parser = argparse.ArgumentParser(prog="video-use doctor")
+        doctor_parser.add_argument("--json", action="store_true")
+        doctor_parser.add_argument("--deep", action="store_true")
+        doctor_parser.add_argument("--project-dir", type=Path, default=None)
+        doctor_args = doctor_parser.parse_args(args)
+        report, healthy = doctor(
+            deep=doctor_args.deep, project_dir=doctor_args.project_dir)
+        if doctor_args.json:
             print(json.dumps({**report, "passed": healthy}, ensure_ascii=False, indent=2))
         else:
             _print_doctor(report, healthy)

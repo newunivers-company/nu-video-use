@@ -1,0 +1,13 @@
+# Install torch/torchaudio with `--torch-backend cu128` on the reference host.
+torch==2.11.0
+torchaudio==2.11.0
+transformers==5.14.1
+accelerate==1.14.0
+huggingface-hub==1.26.1
+speechbrain==1.1.0
+scikit-learn==1.9.0
+soundfile==0.14.0
+librosa==0.11.0
+soynlp==0.0.493
+nagisa==0.3.0
+demucs==4.1.0

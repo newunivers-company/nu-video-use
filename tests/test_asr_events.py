@@ -8,10 +8,7 @@
 
 from __future__ import annotations
 
-import pytest
-
 import asr_events_worker as ev
-
 
 # -------- 겹침 필터 -----------------------------------------------------------
 

@@ -12,10 +12,9 @@ import subprocess
 import sys
 
 import pytest
-from PIL import Image
-
 import timeline_view as tv
 from conftest import HELPERS, make_transcript
+from PIL import Image
 
 pytestmark = pytest.mark.e2e
 
@@ -47,12 +46,29 @@ def test_load_edl_segments_resolves_relative_source_paths(tmp_path):
     assert segs[0]["source_path"] == (tmp_path / "media" / "a.mp4").resolve()
 
 
+def test_load_edl_segments_overlaps_crossfade_offsets(tmp_path):
+    edl = {
+        "sources": {"A": "/x/a.mp4", "B": "/x/b.mp4"},
+        "ranges": [
+            {
+                "source": "A", "start": 0.0, "end": 2.0,
+                "transition": {"type": "crossfade", "duration": 0.25},
+            },
+            {"source": "B", "start": 0.0, "end": 1.0},
+        ],
+    }
+    segs = tv.load_edl_segments(edl, tmp_path)
+    assert segs[0]["transition_after"] == pytest.approx(0.25)
+    assert segs[1]["offset"] == pytest.approx(1.75)
+
+
 # -------- Project view -------------------------------------------------------
 
 
 @pytest.fixture
 def three_segment_edl(edit_dir, landscape_clip, landscape_clip_b):
     edl = {
+        "allow_untranscribed": True,
         "sources": {"A": str(landscape_clip), "B": str(landscape_clip_b)},
         "ranges": [
             {"source": "A", "start": 0.0, "end": 2.0, "beat": "HOOK"},
@@ -124,6 +140,17 @@ def test_edl_view_handles_a_single_segment_with_no_cuts(edit_dir, landscape_clip
     tv.render_edl_timeline(edl, edit_dir, out)
 
     assert out.exists()
+
+
+def test_grab_frame_clamps_past_duration_to_last_decodable_pts(tmp_path, landscape_clip):
+    limit = tv.frame_sample_limit(landscape_clip)
+    assert limit is not None and limit > 0
+
+    out = tmp_path / "tail.jpg"
+    result = tv.grab_frame(landscape_clip, limit + 10.0, out)
+
+    assert result == out
+    assert out.is_file() and out.stat().st_size > 0
 
 
 def test_edl_view_rejects_an_empty_edl(edit_dir):

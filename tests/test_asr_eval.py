@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 
+import asr_eval as ev
 import numpy as np
 import pytest
-
-import asr_eval as ev
 from conftest import make_transcript
-
 
 # -------- CER ----------------------------------------------------------------
 
@@ -22,6 +21,10 @@ def test_punctuation_and_spacing_do_not_count_as_errors():
     """ASR 마다 구두점 습관이 다르다. 그대로 비교하면 오류가 아니라 취향을 잰다."""
     assert ev.cer("가지 마요. 민영 선생님.", "가지 마요, 민영 선생님") == 0.0
     assert ev.cer("혁준씨가 좋아하겠지", "혁준 씨가 좋아하겠지.") == 0.0
+
+
+def test_case_differences_do_not_count_as_recognition_errors():
+    assert ev.cer("Hello world, this is ASR.", "Hello world. This is asr") == 0.0
 
 
 def test_single_character_substitution():
@@ -38,14 +41,37 @@ def test_empty_reference_returns_none():
     assert ev.cer("무언가", "！？…") is None
 
 
+def test_best_cer_accepts_either_overlap_speaker_order():
+    primary = "첫 번째 화자 두 번째 화자"
+    reverse = "두 번째 화자 첫 번째 화자"
+
+    score, variant = ev.best_cer(reverse, primary, [reverse])
+
+    assert score == 0.0
+    assert variant == 1
+
+
+def test_lexical_hypothesis_excludes_typed_audio_events():
+    payload = {
+        "text": "场景被点亮 [神秘的音乐]",
+        "words": [
+            {"text": "场景", "type": "word"},
+            {"text": "[神秘的音乐]", "type": "audio_event"},
+            {"text": "被点亮", "type": "word"},
+        ],
+    }
+
+    assert ev.lexical_hypothesis(payload) == "场景被点亮"
+
+
 def test_edit_distance_is_symmetric():
     a, b = "정 붙이면", "정부팀면"
     assert ev.edit_distance(a, b) == ev.edit_distance(b, a)
 
 
-def test_normalize_strips_only_whitespace_and_punctuation():
+def test_normalize_casefolds_and_strips_whitespace_and_punctuation():
     """숫자는 남긴다 — 잘못 받아쓴 숫자는 취향이 아니라 오류다."""
-    assert ev.normalize_for_cer("A b, 다! 3") == "Ab다3"
+    assert ev.normalize_for_cer("A b, 다! 3") == "ab다3"
     assert ev.normalize_for_cer("한 발 → 한 벌") == "한발한벌"
 
 
@@ -80,6 +106,41 @@ def test_gap_metric_punishes_a_silence_that_is_not_silent(synthetic_signal):
     assert n == 1
     assert gap_db is not None and gap_db < 6, \
         f"소리가 있는 구간을 무음으로 봤는데 대비가 높다: {gap_db}"
+
+
+def test_each_gap_is_routed_to_auto_or_review(synthetic_signal):
+    rms = ev.frame_rms(synthetic_signal)
+    strong = ev.gap_decisions(
+        make_transcript([("a", 0.5, 1.5), ("b", 2.0, 3.0)]), rms
+    )
+    weak = ev.gap_decisions(
+        make_transcript([("a", 0.5, 1.0), ("b", 1.4, 2.4)]), rms
+    )
+
+    assert len(strong) == 1
+    assert strong[0]["decision"] == "auto"
+    assert strong[0]["duration_s"] == 0.5
+    assert strong[0]["contrast_db"] >= ev.AUTO_GAP_MIN_CONTRAST_DB
+    assert strong[0]["right_onset_db"] >= ev.AUTO_GAP_MIN_RIGHT_ONSET_DB
+    assert weak[0]["decision"] == "review"
+    assert {"contrast", "right_onset"} & set(weak[0]["review_reasons"])
+
+
+def test_adaptive_vad_does_not_mark_constant_room_noise_as_speech():
+    rng = np.random.default_rng(20260812)
+    sample_count = int(ev.SR * 3.0)
+    signal = rng.normal(0.0, 0.02, sample_count).astype(np.float32)
+    t = np.arange(int(ev.SR * 0.7)) / ev.SR
+    tone = (0.15 * np.sin(2 * np.pi * 260 * t)).astype(np.float32)
+    signal[int(ev.SR * 0.5):int(ev.SR * 1.2)] += tone
+    signal[int(ev.SR * 1.8):int(ev.SR * 2.5)] += tone
+
+    rms = ev.frame_rms(signal)
+    mask = ev.speech_mask(rms)
+    payload = make_transcript([("a", 0.5, 1.2), ("b", 1.8, 2.5)])
+
+    assert 0.35 < mask.mean() < 0.75
+    assert ev.m_coverage(payload, mask) >= 0.85
 
 
 def test_no_gaps_reports_zero(synthetic_signal):
@@ -184,3 +245,361 @@ def test_evaluate_reads_reference_confidence(tmp_path):
     assert len(rows) == 1
     assert rows[0]["cer"] == 0.0
     assert rows[0]["ref_confidence"] == "reviewed"
+
+
+def test_quality_gate_passes_human_ground_truth_within_thresholds():
+    rows = [
+        {"clip": "a", "n_words": 5, "repetition": 0.02, "cer": 0.04},
+        {"clip": "b", "n_words": 4, "repetition": 0.03, "cer": 0.08},
+    ]
+    gate = ev.quality_gate(
+        rows,
+        {
+            "kind": "human_ground_truth", "annotators": 2,
+            "adjudicated_at": "2026-08-11", "license": "CC BY 4.0",
+        },
+        max_cer=0.10,
+        min_scored=2,
+        require_human_ground_truth=True,
+    )
+    assert gate["passed"]
+
+
+def test_quality_gate_rejects_model_consensus_reference_and_hallucination_loop():
+    rows = [{"clip": "a", "n_words": 5, "repetition": 0.60, "cer": 0.02}]
+    gate = ev.quality_gate(
+        rows,
+        {"kind": "reviewed_consensus"},
+        require_human_ground_truth=True,
+    )
+    assert not gate["passed"]
+    assert any("human_ground_truth" in issue for issue in gate["issues"])
+    assert any("repetition" in issue for issue in gate["issues"])
+
+
+def test_quality_gate_enforces_cut_signal_thresholds():
+    rows = [{
+        "clip": "a", "n_words": 5, "repetition": 0.01, "cer": 0.02,
+        "gap_db": -0.5, "n_gaps": 0, "onset": -0.2, "coverage": 0.1,
+    }]
+    gate = ev.quality_gate(
+        rows,
+        {},
+        min_gap_db=1.0,
+        min_gaps_total=1,
+        min_onset_db=0.0,
+        min_coverage=0.2,
+    )
+    assert not gate["passed"]
+    assert any("gap contrast" in issue for issue in gate["issues"])
+    assert any("cut-candidate" in issue for issue in gate["issues"])
+    assert any("onset contrast" in issue for issue in gate["issues"])
+    assert any("speech coverage" in issue for issue in gate["issues"])
+
+
+def test_quality_gate_requires_individually_qualified_auto_gaps():
+    rows = [{
+        "clip": "a", "n_words": 5, "repetition": 0.01, "cer": 0.02,
+        "gap_db": 8.0, "n_gaps": 2, "n_auto_gaps": 0, "n_review_gaps": 2,
+    }]
+    gate = ev.quality_gate(rows, {}, min_auto_gaps_total=1)
+    assert not gate["passed"]
+    assert any("auto-cut-qualified" in issue for issue in gate["issues"])
+
+
+def test_quality_gate_rejects_bad_clip_and_language_hidden_by_mean():
+    rows = [
+        {
+            "clip": "ja_clean", "n_words": 10, "repetition": 0.0,
+            "cer": 0.0, "reference_language": "ja",
+        },
+        {
+            "clip": "ko_clean", "n_words": 10, "repetition": 0.0,
+            "cer": 0.02, "reference_language": "ko",
+        },
+        {
+            "clip": "zh_noise", "n_words": 10, "repetition": 0.0,
+            "cer": 0.31, "reference_language": "zh",
+        },
+    ]
+
+    gate = ev.quality_gate(
+        rows,
+        {},
+        max_cer=0.15,
+        max_clip_cer=0.25,
+        max_language_cer=0.20,
+    )
+
+    assert not gate["passed"]
+    assert any("clip zh_noise CER" in issue for issue in gate["issues"])
+    assert any("language zh mean CER" in issue for issue in gate["issues"])
+    assert not any("mean CER" in issue and "language" not in issue for issue in gate["issues"])
+
+
+def test_quality_gate_rejects_bad_condition_hidden_by_other_conditions():
+    rows = [
+        {
+            "clip": "clean", "n_words": 10, "repetition": 0.0, "cer": 0.0,
+            "reference_conditions": ["clean"],
+        },
+        {
+            "clip": "overlap", "n_words": 10, "repetition": 0.0, "cer": 0.31,
+            "reference_conditions": ["overlap_speech"],
+        },
+    ]
+
+    gate = ev.quality_gate(
+        rows,
+        {},
+        max_cer=0.20,
+        max_clip_cer=None,
+        max_condition_cer=0.25,
+    )
+
+    assert not gate["passed"]
+    assert any("condition overlap_speech mean CER" in issue for issue in gate["issues"])
+
+
+def test_human_reference_validates_media_hash_and_provenance(tmp_path):
+    media = tmp_path / "media"
+    media.mkdir()
+    clip = media / "c1.webm"
+    clip.write_bytes(b"immutable regression media")
+    digest = hashlib.sha256(clip.read_bytes()).hexdigest()
+    reference = tmp_path / "reference.json"
+    reference.write_text(json.dumps({
+        "_about": {
+            "kind": "human_ground_truth", "language": "ko", "license": "CC BY 4.0",
+            "annotators": 2, "adjudicated_at": "2026-08-11",
+        },
+        "clips": {"c1": {
+            "text": "사람이 확인한 문장", "confidence": "human_adjudicated",
+            "source_uri": "https://example.test/c1", "media_sha256": digest,
+            "consent_or_provenance": "CC-licensed public source",
+            "speech_origin": "human", "language": "ko", "conditions": ["clean"],
+        }},
+    }), encoding="utf-8")
+
+    assert ev.validate_reference(
+        reference, media, require_human_ground_truth=True) == []
+    clip.write_bytes(b"tampered")
+    issues = ev.validate_reference(reference, media, require_human_ground_truth=True)
+    assert any("does not match" in issue for issue in issues)
+
+
+def test_reference_gate_enforces_language_and_recording_condition_coverage(tmp_path):
+    media = tmp_path / "media"
+    media.mkdir()
+    clips = {}
+    specs = {
+        "ko_clean": ("ko", ["clean"], {}),
+        "ja_noisy": ("ja", ["noise", "long_pause"], {"longest_pause_s": 0.7}),
+        "zh_music": ("zh", ["music", "multi_speaker"], {"speaker_count": 2}),
+    }
+    for clip_id, (language, conditions, extra) in specs.items():
+        source = media / f"{clip_id}.wav"
+        source.write_bytes(clip_id.encode())
+        clips[clip_id] = {
+            "text": f"reference {clip_id}",
+            "confidence": "human_adjudicated",
+            "source_uri": f"https://example.test/{clip_id}",
+            "media_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "consent_or_provenance": "licensed test fixture",
+            "speech_origin": "human",
+            "language": language,
+            "conditions": conditions,
+            **extra,
+        }
+    reference = tmp_path / "reference.json"
+    reference.write_text(json.dumps({
+        "_about": {
+            "kind": "human_ground_truth", "language": "multilingual",
+            "license": "CC BY 4.0", "annotators": 2,
+            "adjudicated_at": "2026-08-12",
+        },
+        "clips": clips,
+    }), encoding="utf-8")
+
+    assert ev.validate_reference(
+        reference,
+        media,
+        require_human_ground_truth=True,
+        required_languages=("ja", "ko", "zh"),
+        required_conditions=("clean", "long_pause", "multi_speaker", "music", "noise"),
+    ) == []
+    assert ev.reference_coverage(reference) == {
+        "languages": {"ja": 1, "ko": 1, "zh": 1},
+        "conditions": {
+            "clean": 1, "long_pause": 1, "multi_speaker": 1, "music": 1, "noise": 1,
+        },
+        "speech_origins": {"human": 3},
+    }
+
+    issues = ev.validate_reference(
+        reference,
+        media,
+        require_human_ground_truth=True,
+        required_languages=("en", "ko"),
+        required_conditions=("clean", "studio_echo"),
+    )
+    assert any("missing required language(s): en" in issue for issue in issues)
+    assert any("unsupported required condition(s): studio_echo" in issue for issue in issues)
+
+
+def test_verified_gate_accepts_independently_validated_corpus_reference(tmp_path):
+    media = tmp_path / "media"
+    media.mkdir()
+    clip = media / "ko_noise.wav"
+    clip.write_bytes(b"derived but immutable corpus audio")
+    reference = tmp_path / "reference.json"
+    reference.write_text(json.dumps({
+        "_about": {
+            "kind": "validated_corpus_ground_truth",
+            "language": "multilingual",
+            "license": "CC BY 4.0",
+            "source_dataset": "google/fleurs",
+            "dataset_revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+            "validation_protocol_uri": "https://arxiv.org/abs/2205.12446",
+            "native_recordings_per_sentence": 3,
+            "independent_validation": True,
+        },
+        "clips": {"ko_noise": {
+            "text": "검증된 공개 코퍼스 문장",
+            "confidence": "corpus_validated_derived",
+            "source_uri": "https://huggingface.co/datasets/google/fleurs",
+            "media_sha256": hashlib.sha256(clip.read_bytes()).hexdigest(),
+            "consent_or_provenance": "CC BY 4.0 FLEURS test recording",
+            "speech_origin": "human",
+            "language": "ko",
+            "conditions": ["noise"],
+            "transformation": "deterministic white-noise mix at 12 dB SNR",
+        }},
+    }), encoding="utf-8")
+
+    assert ev.validate_reference(
+        reference,
+        media,
+        require_verified_ground_truth=True,
+        required_languages=("ko",),
+        required_conditions=("noise",),
+    ) == []
+    gate = ev.quality_gate(
+        [{"clip": "ko_noise", "n_words": 4, "repetition": 0.0, "cer": 0.02}],
+        ev.reference_metadata(reference),
+        min_scored=1,
+        require_verified_ground_truth=True,
+    )
+    assert gate["passed"]
+
+
+def test_verified_gate_rejects_unvalidated_or_untracked_corpus_reference(tmp_path):
+    media = tmp_path / "media"
+    media.mkdir()
+    clip = media / "c.wav"
+    clip.write_bytes(b"audio")
+    reference = tmp_path / "reference.json"
+    reference.write_text(json.dumps({
+        "_about": {
+            "kind": "licensed_dataset_reference",
+            "language": "ko",
+            "license": "CC BY 4.0",
+        },
+        "clips": {"c": {
+            "text": "문장",
+            "confidence": "reviewed",
+            "media_sha256": hashlib.sha256(clip.read_bytes()).hexdigest(),
+        }},
+    }), encoding="utf-8")
+
+    issues = ev.validate_reference(
+        reference, media, require_verified_ground_truth=True
+    )
+    assert any("validated_corpus_ground_truth" in issue for issue in issues)
+    assert any("source_uri" in issue for issue in issues)
+
+
+def test_derived_validated_corpus_reference_requires_transformation(tmp_path):
+    media = tmp_path / "media"
+    media.mkdir()
+    clip = media / "c.wav"
+    clip.write_bytes(b"audio")
+    reference = tmp_path / "reference.json"
+    reference.write_text(json.dumps({
+        "_about": {
+            "kind": "validated_corpus_ground_truth",
+            "language": "ko",
+            "license": "CC BY 4.0",
+            "source_dataset": "google/fleurs",
+            "dataset_revision": "revision",
+            "validation_protocol_uri": "https://arxiv.org/abs/2205.12446",
+            "native_recordings_per_sentence": 3,
+            "independent_validation": True,
+        },
+        "clips": {"c": {
+            "text": "문장",
+            "confidence": "corpus_validated_derived",
+            "source_uri": "https://example.test/corpus/c",
+            "media_sha256": hashlib.sha256(clip.read_bytes()).hexdigest(),
+            "consent_or_provenance": "licensed corpus",
+            "speech_origin": "human",
+            "conditions": ["noise"],
+        }},
+    }), encoding="utf-8")
+
+    issues = ev.validate_reference(
+        reference, media, require_verified_ground_truth=True
+    )
+    assert any("requires transformation" in issue for issue in issues)
+
+
+def test_overlap_reference_requires_measured_overlap_and_alternative_order(tmp_path):
+    media = tmp_path / "media"
+    media.mkdir()
+    clip = media / "c.wav"
+    clip.write_bytes(b"overlapping speech")
+    base = {
+        "_about": {
+            "kind": "validated_corpus_ground_truth",
+            "language": "ko",
+            "license": "CC BY 4.0",
+            "source_dataset": "google/fleurs",
+            "dataset_revision": "revision",
+            "validation_protocol_uri": "https://arxiv.org/abs/2205.12446",
+            "native_recordings_per_sentence": 3,
+            "independent_validation": True,
+        },
+        "clips": {"c": {
+            "text": "화자 하나 화자 둘",
+            "confidence": "corpus_validated_derived",
+            "source_uri": "https://example.test/corpus/c",
+            "media_sha256": hashlib.sha256(clip.read_bytes()).hexdigest(),
+            "consent_or_provenance": "licensed corpus",
+            "speech_origin": "human",
+            "language": "ko",
+            "conditions": ["overlap_speech"],
+            "speaker_count": 2,
+            "transformation": "two recordings mixed with exact overlap",
+        }},
+    }
+    reference = tmp_path / "reference.json"
+    reference.write_text(json.dumps(base), encoding="utf-8")
+
+    issues = ev.validate_reference(
+        reference,
+        media,
+        require_verified_ground_truth=True,
+        required_conditions=("overlap_speech",),
+    )
+    assert any("overlap_s >= 0.3" in issue for issue in issues)
+    assert any("requires text_alternatives" in issue for issue in issues)
+
+    base["clips"]["c"]["overlap_s"] = 0.7
+    base["clips"]["c"]["text_alternatives"] = ["화자 둘 화자 하나"]
+    reference.write_text(json.dumps(base), encoding="utf-8")
+    assert ev.validate_reference(
+        reference,
+        media,
+        require_verified_ground_truth=True,
+        required_conditions=("overlap_speech",),
+    ) == []

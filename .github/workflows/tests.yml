@@ -20,14 +20,16 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: ${{ matrix.python }}
-      - name: Install ffmpeg
+      - name: Install FFmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Install test dependencies
         run: uv sync --extra dev
       - name: Compile Python sources
         run: uv run python -m compileall -q helpers tests
-      - name: Run unit suite
-        run: uv run pytest -m "not e2e"
+      - name: Run static analysis
+        run: uv run ruff check helpers tests
+      - name: Run unit and integration suite
+        run: uv run pytest -m "not e2e" --cov=helpers --cov-report=term
       - name: Smoke-test installed CLI
         run: |
           uv run video-use doctor --json
@@ -40,9 +42,27 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.13"
-      - name: Install ffmpeg
+      - name: Install FFmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Install test dependencies
         run: uv sync --extra dev
-      - name: Run real ffmpeg renders
+      - name: Run real FFmpeg renders
         run: uv run pytest -m e2e
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install release dependencies
+        run: uv sync --extra dev
+      - name: Run clean-wheel release gate
+        run: uv run video-use release-check --skip-e2e
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video-use-dist
+          path: dist/*

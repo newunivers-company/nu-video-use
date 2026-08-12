@@ -235,6 +235,10 @@ def edit_dir(tmp_path) -> Path:
 
 
 def write_edl(edit_dir: Path, edl: dict) -> Path:
+    # Most render E2E cases exercise codec/canvas/audio behavior with synthetic
+    # tone clips and intentionally have no speech transcript. Production EDLs
+    # are strict by default; these fixtures opt out explicitly.
+    edl.setdefault("allow_untranscribed", True)
     path = edit_dir / "edl.json"
     path.write_text(json.dumps(edl, indent=2), encoding="utf-8")
     return path

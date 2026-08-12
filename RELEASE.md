@@ -9,14 +9,12 @@
 ## Release checklist
 
 1. Update `CHANGELOG.md` and the version in `pyproject.toml`.
-2. Run `uv lock --check`, `uv run python -m compileall -q helpers tests`, and
-   both pytest groups: `-m "not e2e"` and `-m e2e`.
-3. Run `uv run video-use doctor --json` and build a wheel with `uv build`.
-4. Install that wheel into a clean virtual environment and smoke-test
-   `video-use --help`, `video-use ingest --help`, `video-use validate --help`,
-   and `video-use render --help`.
-5. Merge through a pull request after both GitHub Actions jobs pass.
-6. Tag the merge commit as `vX.Y.Z` and attach the changelog section to the
+2. Run `uv run video-use release-check`. It checks the lockfile, source
+   compilation, diff whitespace, Ruff, branch coverage, unit/integration tests,
+   real ffmpeg E2E renders, package build, and clean-wheel CLI/resources.
+3. Run `uv run video-use doctor --json` in the target operator environment.
+4. Merge through a reviewed pull request after the local release report passes.
+5. Tag the merge commit as `vX.Y.Z` and attach the changelog section to the
    release. Do not tag feature branches.
 
 Hosted Scribe and GPU ASR probes are opt-in release checks because they can

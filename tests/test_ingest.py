@@ -6,9 +6,8 @@ import socket
 import subprocess
 from pathlib import Path
 
-import pytest
-
 import ingest
+import pytest
 import video_use
 
 
@@ -164,6 +163,51 @@ def test_ingest_writes_atomic_provenance_manifest(tmp_path, monkeypatch):
     assert item["section_end"] == 8.0
     assert item["path"] == media.name
     assert item["fingerprint"]["size"] == len(b"synthetic-media")
+
+
+def test_manifest_keeps_distinct_sections_from_the_same_url(tmp_path):
+    output = tmp_path / "downloads"
+    output.mkdir()
+    media_paths = []
+    for name, start, end in (("section-a.mp4", 0.0, 10.0), ("section-b.mp4", 10.0, 20.0)):
+        media = output / name
+        media.write_bytes(name.encode())
+        media.with_suffix(".info.json").write_text(json.dumps({
+            "id": "same",
+            "webpage_url": "https://example.com/watch/same",
+            "section_start": start,
+            "section_end": end,
+            "format_id": "1080p",
+        }), encoding="utf-8")
+        media_paths.append(media)
+        ingest.update_manifest(output, [media])
+
+    payload = json.loads((output / "ingest-manifest.json").read_text(encoding="utf-8"))
+    assert {item["path"] for item in payload["items"]} == {path.name for path in media_paths}
+
+
+def test_edit_downloads_are_registered_in_project_inventory(tmp_path, monkeypatch):
+    edit = tmp_path / "edit"
+    args = _args(tmp_path, output_dir=edit / "downloads")
+    media = args.output_dir / "remote.mp4"
+    info = media.with_suffix(".info.json")
+    monkeypatch.setattr(ingest, "validate_url", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ingest.shutil, "which", lambda command: "/tools/yt-dlp")
+
+    def fake_run(command, capture_output, text):
+        media.parent.mkdir(parents=True, exist_ok=True)
+        media.write_bytes(b"remote")
+        info.write_text(json.dumps({
+            "id": "remote", "webpage_url": args.urls[0]
+        }), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, stdout=f"{media}\n", stderr="")
+
+    monkeypatch.setattr(ingest.subprocess, "run", fake_run)
+    ingest.ingest(args)
+    payload = json.loads((edit / "sources.json").read_text(encoding="utf-8"))
+    assert len(payload["sources"]) == 1
+    entry = next(iter(payload["sources"].values()))
+    assert entry["path"] == "downloads/remote.mp4"
 
 
 def test_missing_yt_dlp_has_install_hint(tmp_path, monkeypatch):

@@ -11,7 +11,6 @@ import subprocess
 from pathlib import Path
 
 import pytest
-
 import verify
 from conftest import write_edl
 
@@ -19,6 +18,21 @@ pytestmark = pytest.mark.e2e
 
 REPO = Path(__file__).resolve().parent.parent
 RENDER = REPO / "helpers" / "render.py"
+
+
+def test_boundaries_follow_rendered_frame_quantization():
+    edl = {
+        "ranges": [
+            {"source": "A", "start": 0.0, "end": 1.2},
+            {"source": "A", "start": 2.0, "end": 3.2},
+            {"source": "A", "start": 4.0, "end": 5.2},
+        ]
+    }
+
+    boundaries, total = verify.boundaries_of(edl, 24)
+
+    assert boundaries == pytest.approx([29 / 24, 58 / 24])
+    assert total == pytest.approx(87 / 24)
 
 
 def _render(edit_dir: Path, clip: Path, ranges: list[tuple[float, float]],

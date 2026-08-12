@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "project_owner": "replace-me",
+  "rights_confirmed": false,
+  "consent_status": "unconfirmed",
+  "external_processing": "local_only",
+  "retention": "Describe source, transcript, preview, and final-output retention here.",
+  "notes": "Copy to <project>/dataset-policy.json and confirm every field before processing."
+}

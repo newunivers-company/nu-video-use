@@ -1,6 +1,6 @@
 [project]
 name = "video-use"
-version = "0.2.0"
+version = "0.3.0"
 description = "Agent-driven video editing with word-level ASR, deterministic ffmpeg rendering, and machine verification"
 readme = "README.md"
 license = "MIT"
@@ -17,7 +17,11 @@ video-use = "helpers.video_use:main"
 
 [project.optional-dependencies]
 animations = ["manim"]
-dev = ["pytest>=8.0"]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=7.0",
+    "ruff>=0.16.2",
+]
 # helpers/asr_local.py only. Deliberately NOT a base dependency: it pulls a
 # CUDA runtime and model weights, which most sessions never need because they
 # use the hosted Scribe path. Install with `uv sync --extra asr`, or run the
@@ -30,9 +34,34 @@ markers = [
     "e2e: end-to-end render through real ffmpeg (slow; deselect with -m 'not e2e')",
 ]
 
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B"]
+
+[tool.coverage.run]
+branch = true
+source = ["helpers"]
+omit = [
+    "helpers/asr_diarize_worker.py",
+    "helpers/asr_qwen_worker.py",
+    "helpers/asr_separate_worker.py",
+    "helpers/asr_whisperx_worker.py",
+]
+
+[tool.coverage.report]
+fail_under = 51
+show_missing = true
+skip_covered = true
+
 [build-system]
 requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["helpers"]
+
+[tool.setuptools.package-data]
+helpers = ["asr_models.json", "edl.schema.json"]

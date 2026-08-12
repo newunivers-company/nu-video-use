@@ -22,9 +22,21 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 try:
-    from transcript_cache import atomic_write_json, source_fingerprint
+    from transcript_cache import (
+        assign_source_ids,
+        atomic_write_json,
+        portable_path,
+        source_fingerprint,
+        write_sources_manifest,
+    )
 except ImportError:
-    from helpers.transcript_cache import atomic_write_json, source_fingerprint
+    from helpers.transcript_cache import (
+        assign_source_ids,
+        atomic_write_json,
+        portable_path,
+        source_fingerprint,
+        write_sources_manifest,
+    )
 
 
 DEFAULT_TEMPLATE = "%(title).120B [%(id)s].%(ext)s"
@@ -195,6 +207,21 @@ def _manifest_entry(media_path: Path, output_dir: Path) -> dict:
     }
 
 
+def _manifest_key(entry: dict) -> str:
+    """Identify one acquired asset without collapsing distinct time sections."""
+    return json.dumps(
+        [
+            entry.get("webpage_url") or entry.get("id"),
+            entry.get("section_start"),
+            entry.get("section_end"),
+            entry.get("format_id"),
+            entry.get("path"),
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
 def update_manifest(output_dir: Path, media_paths: list[Path]) -> Path:
     manifest_path = output_dir / "ingest-manifest.json"
     previous = _read_json(manifest_path)
@@ -203,12 +230,10 @@ def update_manifest(output_dir: Path, media_paths: list[Path]) -> Path:
     for entry in old_entries:
         if not isinstance(entry, dict):
             continue
-        key = str(entry.get("webpage_url") or entry.get("id") or entry.get("path"))
-        by_key[key] = entry
+        by_key[_manifest_key(entry)] = entry
     for media_path in media_paths:
         entry = _manifest_entry(media_path, output_dir)
-        key = str(entry.get("webpage_url") or entry.get("id") or entry["path"])
-        by_key[key] = entry
+        by_key[_manifest_key(entry)] = entry
     payload = {
         "version": 1,
         "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -246,6 +271,23 @@ def ingest(args: argparse.Namespace) -> tuple[list[Path], Path]:
             continue
         media_paths.append(candidate)
     manifest = update_manifest(output_dir, media_paths)
+    inventory_edit_dir = getattr(args, "edit_dir", None)
+    if inventory_edit_dir is None and output_dir.name == "downloads" and output_dir.parent.name == "edit":
+        inventory_edit_dir = output_dir.parent
+    if inventory_edit_dir is not None and media_paths:
+        edit_dir = Path(inventory_edit_dir).expanduser().resolve()
+        source_ids = assign_source_ids(media_paths, edit_dir)
+        write_sources_manifest(
+            edit_dir,
+            source_ids,
+            metadata={
+                path: {
+                    "provenance_manifest": portable_path(manifest, edit_dir),
+                    "provenance": _manifest_entry(path, output_dir),
+                }
+                for path in media_paths
+            },
+        )
     return media_paths, manifest
 
 
@@ -257,6 +299,12 @@ def parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path("edit/downloads"),
         help="Destination directory (default: ./edit/downloads)",
+    )
+    ap.add_argument(
+        "--edit-dir",
+        type=Path,
+        default=None,
+        help="Also merge downloads into this project's sources.json (inferred for an edit/downloads destination)",
     )
     ap.add_argument("--max-height", type=int, default=1080)
     ap.add_argument("--max-filesize", default="2G")

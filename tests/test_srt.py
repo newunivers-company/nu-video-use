@@ -13,7 +13,6 @@ import re
 from pathlib import Path
 
 import pytest
-
 import render
 from conftest import make_transcript
 
@@ -93,6 +92,7 @@ def test_rule5_offset_advances_even_when_a_transcript_is_missing(edit_dir):
         edit_dir / "transcripts" / "B.json",
     )
     edl = {
+        "allow_untranscribed": True,
         "sources": {"A": "/nonexistent/A.mp4", "B": "/nonexistent/B.mp4"},
         "ranges": [
             {"source": "A", "start": 0.0, "end": 3.0},   # no transcript on disk
@@ -161,6 +161,32 @@ def test_chunk_breaks_early_on_punctuation(edit_dir):
     assert cues[1][2] == "NEW LINE"
 
 
+@pytest.mark.parametrize(
+    ("tokens", "expected"),
+    [
+        (["今日", "は", "いい", "天気", "です", "。"], "今日はいい天気です。"),
+        (["今", "天", "天", "气", "很", "好", "。"], "今天天气很好。"),
+        (["오늘은", "날씨가", "좋습니다", "."], "오늘은 날씨가 좋습니다."),
+        (["AI", "モデル", "を", "使う", "。"], "AIモデルを使う。"),
+    ],
+)
+def test_cjk_caption_spacing_is_script_aware(edit_dir, tokens, expected):
+    make_transcript(
+        [(token, index * 0.2, index * 0.2 + 0.15) for index, token in enumerate(tokens)],
+        edit_dir / "transcripts" / "A.json",
+    )
+    edl = {
+        "sources": {"A": "/nonexistent/A.mp4"},
+        "ranges": [{"source": "A", "start": 0.0, "end": 3.0}],
+        "subtitle_style": {"max_words": 20, "max_chars": 40},
+    }
+    out = edit_dir / "master.srt"
+
+    render.build_master_srt(edl, edit_dir, out)
+
+    assert parse_srt(out)[0][2] == expected
+
+
 def test_cue_times_are_monotonic_and_non_degenerate(two_segment_project):
     edl, edit_dir = two_segment_project
     out = edit_dir / "master.srt"
@@ -171,3 +197,51 @@ def test_cue_times_are_monotonic_and_non_degenerate(two_segment_project):
         assert end > start, f"zero/negative-length cue: {text}"
     starts = [c[0] for c in cues]
     assert starts == sorted(starts), "cues must be ordered on the output timeline"
+
+
+def test_caption_times_follow_range_speed(edit_dir):
+    make_transcript(
+        [("Slow", 0.5, 1.0), ("Words", 1.2, 1.6), ("Next", 3.0, 3.4)],
+        edit_dir / "transcripts" / "A.json",
+    )
+    edl = {
+        "sources": {"A": "/nonexistent/A.mp4"},
+        "ranges": [
+            {"source": "A", "start": 0.0, "end": 2.0, "speed": 0.5},
+            {"source": "A", "start": 3.0, "end": 4.0},
+        ],
+    }
+    out = edit_dir / "master.srt"
+    render.build_master_srt(edl, edit_dir, out)
+
+    cues = parse_srt(out)
+    assert cues[0][0] == pytest.approx(1.0, abs=0.01)
+    assert cues[0][1] == pytest.approx(3.2, abs=0.01)
+    assert cues[1][0] == pytest.approx(4.0, abs=0.01)
+
+
+def test_caption_offsets_and_tail_follow_crossfade_overlap(edit_dir):
+    make_transcript(
+        [("First", 1.2, 1.5), ("Tail", 1.6, 1.9)],
+        edit_dir / "transcripts" / "A.json",
+    )
+    make_transcript(
+        [("Second", 0.0, 0.3), ("Starts", 0.4, 0.7)],
+        edit_dir / "transcripts" / "B.json",
+    )
+    edl = {
+        "sources": {"A": "/nonexistent/A.mp4", "B": "/nonexistent/B.mp4"},
+        "ranges": [
+            {
+                "source": "A", "start": 0.0, "end": 2.0,
+                "transition": {"type": "crossfade", "duration": 0.25},
+            },
+            {"source": "B", "start": 0.0, "end": 1.0},
+        ],
+    }
+    out = edit_dir / "master.srt"
+    render.build_master_srt(edl, edit_dir, out)
+
+    cues = parse_srt(out)
+    assert cues[0][1] == pytest.approx(1.75, abs=0.01)
+    assert cues[1][0] == pytest.approx(1.75, abs=0.01)

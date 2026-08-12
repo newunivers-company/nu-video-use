@@ -13,7 +13,7 @@ import subprocess
 from types import SimpleNamespace
 
 import pytest
-
+import verify
 from conftest import (
     has_audio_stream,
     make_transcript,
@@ -117,6 +117,16 @@ def test_build_subtitles_produces_cues_and_burns_them(edit_dir, landscape_clip):
     body = srt.read_text(encoding="utf-8")
     assert "HELLO WORLD" in body
     assert out.exists() and out.stat().st_size > 0
+
+    report = verify.Report()
+    verify.check_caption_visibility(
+        out,
+        srt,
+        report,
+        reference=edit_dir / "base_draft.mp4",
+    )
+    assert report.measures["caption_visibility_ratio"] == 1.0
+    assert not report.failed
 
 
 def test_overlay_composites_without_changing_duration(
@@ -364,6 +374,93 @@ def test_audio_does_not_drift_from_video_across_cuts(edit_dir, landscape_clip, n
     )
 
 
+def test_misaligned_hard_cuts_remain_true_cfr_after_stream_copy(
+    edit_dir, tmp_path
+):
+    """Three 1.2s cuts used to become r=120 and avg≈23.6 after concat."""
+    from conftest import make_clip
+
+    source_24fps = make_clip(
+        tmp_path / "source-24fps.mp4", width=320, height=180,
+        duration=6.0, fps=24,
+    )
+    edl = write_edl(edit_dir, {
+        "sources": {"A": str(source_24fps)},
+        "ranges": [
+            {"source": "A", "start": 0.25, "end": 1.45},
+            {"source": "A", "start": 2.20, "end": 3.40},
+            {"source": "A", "start": 4.30, "end": 5.50},
+        ],
+        "grade": "none",
+        "output": {"fps": 24},
+    })
+    out = edit_dir / "misaligned-hard-cuts.mp4"
+
+    proc = run_render(edl, out, "--draft", "--no-loudnorm")
+    assert proc.returncode == 0, proc.stderr
+    probed = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-count_frames", "-show_entries",
+            "stream=r_frame_rate,avg_frame_rate,nb_read_frames,duration",
+            "-of", "json", str(out),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    stream = json.loads(probed.stdout)["streams"][0]
+    assert stream["r_frame_rate"] == "24/1"
+    assert stream["avg_frame_rate"] == "24/1"
+    assert int(stream["nb_read_frames"]) == 87
+    assert float(stream["duration"]) == pytest.approx(3.625, abs=0.001)
+
+    frames = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_frames", "-show_entries", "frame=best_effort_timestamp_time",
+            "-of", "csv=p=0", str(out),
+        ],
+        capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+    timestamps = [float(line.split(",", 1)[0]) for line in frames if line.strip()]
+    assert timestamps
+    assert all(
+        (right - left) == pytest.approx(1 / 24, abs=0.000002)
+        for left, right in zip(timestamps, timestamps[1:], strict=False)
+    )
+    assert abs(_decoded_audio_seconds(out) - _decoded_video_seconds(out, 24)) < 0.060
+    import verify
+
+    report = verify.verify(edl, out, check_subtitles=False)
+    assert not any(
+        finding.severity == "fail" and finding.check == "audio_pop"
+        for finding in report.findings
+    ), [(finding.check, finding.message) for finding in report.findings]
+
+
+def test_mixed_duration_silent_insert_keeps_cfr_and_av_alignment(
+    edit_dir, landscape_clip, silent_clip
+):
+    """1.1/1.2/1.3s mixed-source cuts exposed a gap after a short last frame."""
+    edl = write_edl(edit_dir, {
+        "sources": {"A": str(landscape_clip), "B": str(silent_clip)},
+        "ranges": [
+            {"source": "A", "start": 0.2, "end": 1.3},
+            {"source": "B", "start": 0.4, "end": 1.6},
+            {"source": "A", "start": 2.3, "end": 3.6},
+        ],
+        "grade": "none",
+        "output": {"fps": 24},
+    })
+    out = edit_dir / "mixed-duration-silent-insert.mp4"
+
+    proc = run_render(edl, out, "--draft", "--no-loudnorm")
+    assert proc.returncode == 0, proc.stderr
+    values = probe(out, "stream=r_frame_rate,avg_frame_rate").splitlines()
+    assert values == ["24/1", "24/1"]
+    assert _decoded_video_seconds(out, 24) == pytest.approx(86 / 24, abs=0.001)
+    assert abs(_decoded_audio_seconds(out) - _decoded_video_seconds(out, 24)) < 0.040
+
+
 def test_silent_audio_does_not_crash_the_loudnorm_pass(edit_dir, silent_clip):
     """A fully silent edit measures as -inf LUFS with an inf target offset.
     Feeding that into loudnorm pass 2 aborts ffmpeg with exit 222, so the
@@ -473,3 +570,91 @@ def test_intermediate_prenorm_file_is_cleaned_up(edit_dir, landscape_clip):
     proc = run_render(edl, out, "--draft")
     assert proc.returncode == 0, proc.stderr
     assert not out.with_suffix(".prenorm.mp4").exists(), "temp file left behind"
+
+
+@pytest.mark.parametrize(("speed", "expected"), [(0.5, 4.0), (2.0, 1.0)])
+def test_range_speed_changes_the_real_output_duration(
+    edit_dir, landscape_clip, speed, expected
+):
+    edl = write_edl(edit_dir, {
+        "sources": {"A": str(landscape_clip)},
+        "ranges": [{"source": "A", "start": 0.0, "end": 2.0, "speed": speed}],
+        "grade": "none",
+    })
+    out = edit_dir / f"speed-{speed}.mp4"
+
+    proc = run_render(edl, out, "--draft", "--no-loudnorm")
+    assert proc.returncode == 0, proc.stderr
+    assert probe_duration(out) == pytest.approx(expected, abs=0.25)
+
+
+def test_external_audio_track_renders_with_the_base(edit_dir, landscape_clip, landscape_clip_b):
+    edl = write_edl(edit_dir, {
+        "sources": {"A": str(landscape_clip)},
+        "ranges": [{"source": "A", "start": 0.0, "end": 3.0}],
+        "grade": "none",
+        "audio_tracks": [{
+            "file": str(landscape_clip_b),
+            "start_in_output": 0.5,
+            "source_start": 1.0,
+            "duration": 1.5,
+            "gain_db": -12,
+        }],
+    })
+    out = edit_dir / "mixed-audio.mp4"
+
+    proc = run_render(edl, out, "--draft", "--no-loudnorm")
+    assert proc.returncode == 0, proc.stderr
+    assert has_audio_stream(out)
+    assert probe_duration(out) == pytest.approx(3.0, abs=0.25)
+
+
+def test_crossfade_renders_video_audio_and_overlap_duration(
+    edit_dir, landscape_clip, landscape_clip_b
+):
+    edl = write_edl(edit_dir, {
+        "sources": {"A": str(landscape_clip), "B": str(landscape_clip_b)},
+        "ranges": [
+            {
+                "source": "A", "start": 0.0, "end": 2.0,
+                "transition": {"type": "crossfade", "duration": 0.25},
+            },
+            {"source": "B", "start": 1.0, "end": 3.0},
+        ],
+        "grade": "none",
+        "total_duration_s": 3.75,
+    })
+    out = edit_dir / "crossfade.mp4"
+
+    proc = run_render(edl, out, "--draft", "--no-loudnorm")
+    assert proc.returncode == 0, proc.stderr
+    assert "transition composite" in proc.stdout
+    assert has_audio_stream(out)
+    assert probe_duration(out) == pytest.approx(3.75, abs=0.25)
+    import verify
+
+    report = verify.verify(edl, out)
+    assert not any(
+        finding.severity == "fail" and finding.check in {"duration", "av_sync"}
+        for finding in report.findings
+    )
+
+
+def test_failed_ffmpeg_composite_preserves_previous_output(edit_dir, landscape_clip):
+    broken_overlay = edit_dir / "broken-overlay.mp4"
+    broken_overlay.write_bytes(b"not media")
+    edl = write_edl(edit_dir, {
+        "sources": {"A": str(landscape_clip)},
+        "ranges": [{"source": "A", "start": 0.0, "end": 1.0}],
+        "grade": "none",
+        "overlays": [{
+            "file": str(broken_overlay), "start_in_output": 0.0, "duration": 0.5,
+        }],
+    })
+    out = edit_dir / "final.mp4"
+    out.write_bytes(b"last-good")
+
+    proc = run_render(edl, out, "--draft", "--no-loudnorm")
+    assert proc.returncode != 0
+    assert out.read_bytes() == b"last-good"
+    assert not list(edit_dir.glob(".video-use-render-*"))

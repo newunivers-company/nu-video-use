@@ -32,10 +32,16 @@ import json
 import subprocess
 import sys
 import tempfile
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+try:
+    from edl import range_speed, range_timeline_duration, transition_duration_after
+except ImportError:
+    from helpers.edl import range_speed, range_timeline_duration, transition_duration_after
 
 try:
     from transcript_cache import source_id_from_manifest
@@ -133,7 +139,8 @@ def words_in_range(transcript_path: Path, start: float, end: float) -> list[dict
     data = json.loads(transcript_path.read_text())
     out: list[dict] = []
     for w in data.get("words", []):
-        t = w.get("type", "word")
+        if w.get("type", "word") != "word":
+            continue
         ws = w.get("start")
         we = w.get("end")
         if ws is None or we is None:
@@ -290,7 +297,6 @@ def render_timeline(
         )
 
         # Filmstrip
-        x = 50
         strip_width = canvas_width - 100
         if total_frame_w <= strip_width:
             cursor = 50
@@ -412,12 +418,32 @@ def resolve_edl_path(maybe_path: str, base: Path) -> Path:
 def load_edl_segments(edl: dict, edit_dir: Path) -> list[dict]:
     """Flatten an EDL into segments carrying both source and output timings."""
     sources = edl.get("sources", {})
+    spec = edl.get("output") or {}
+    fps_value = spec.get("fps")
+    if not fps_value and edl.get("ranges"):
+        first = edl["ranges"][0]
+        first_path = resolve_edl_path(sources[first["source"]], edit_dir)
+        try:
+            fps_value = subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=r_frame_rate",
+                    "-of", "default=noprint_wrappers=1:nokey=1", str(first_path),
+                ],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+        except subprocess.CalledProcessError:
+            fps_value = None
+    try:
+        output_fps = Fraction(str(fps_value or 24))
+    except (ValueError, ZeroDivisionError):
+        output_fps = Fraction(24, 1)
     segments: list[dict] = []
     offset = 0.0
     for i, r in enumerate(edl.get("ranges", [])):
         start = float(r["start"])
         end = float(r["end"])
-        duration = max(0.0, end - start)
+        duration = max(0.0, range_timeline_duration(r, output_fps))
         segments.append({
             "index": i,
             "source_name": r["source"],
@@ -425,17 +451,58 @@ def load_edl_segments(edl: dict, edit_dir: Path) -> list[dict]:
             "start": start,
             "end": end,
             "duration": duration,
+            "speed": range_speed(r),
             "offset": offset,
+            "transition_after": transition_duration_after(r),
             "beat": r.get("beat") or r.get("note") or "",
         })
-        offset += duration
+        offset += duration - transition_duration_after(r)
     return segments
 
 
-def grab_frame(video: Path, t: float, dest: Path) -> Path | None:
-    """Extract a single frame, or None if the time is out of range."""
+def frame_sample_limit(video: Path) -> float | None:
+    """Return the latest CFR timestamp expected to decode a displayed frame."""
+
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=r_frame_rate,duration:format=duration",
+                "-of", "json", str(video),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        payload = json.loads(result.stdout)
+        stream = (payload.get("streams") or [{}])[0]
+        duration_raw = stream.get("duration") or (payload.get("format") or {}).get("duration")
+        duration = float(duration_raw)
+        fps = Fraction(str(stream.get("r_frame_rate") or "0/1"))
+        if duration <= 0 or fps <= 0:
+            return None
+        return max(0.0, duration - 1.0 / float(fps))
+    except (IndexError, KeyError, OSError, ValueError, ZeroDivisionError,
+            subprocess.CalledProcessError, json.JSONDecodeError):
+        return None
+
+
+def grab_frame(
+    video: Path,
+    t: float,
+    dest: Path,
+    *,
+    last_frame_time: float | None = None,
+) -> Path | None:
+    """Extract one frame after clamping a tail request to the last CFR PTS."""
+
+    if last_frame_time is None:
+        last_frame_time = frame_sample_limit(video)
+    sample_time = max(0.0, t)
+    if last_frame_time is not None:
+        sample_time = min(sample_time, last_frame_time)
     cmd = [
-        "ffmpeg", "-y", "-ss", f"{max(0.0, t):.3f}", "-i", str(video),
+        "ffmpeg", "-y", "-ss", f"{sample_time:.6f}", "-i", str(video),
         "-frames:v", "1", "-q:v", "3", "-vf", "scale=320:-2", str(dest),
     ]
     r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -467,7 +534,7 @@ def render_edl_timeline(
     if not segments:
         raise SystemExit("EDL has no ranges")
 
-    total = sum(s["duration"] for s in segments)
+    total = segments[-1]["offset"] + segments[-1]["duration"]
 
     # Checkpoints: the head of the edit, every internal cut, and the tail.
     # Each is (label, [(caption, video, timestamp), ...]).
@@ -479,7 +546,7 @@ def render_edl_timeline(
     def frame_ref(seg: dict, local: float) -> tuple[Path, float]:
         if rendered is not None:
             return rendered, out_time(seg, local)
-        return seg["source_path"], seg["start"] + local
+        return seg["source_path"], seg["start"] + local * seg["speed"]
 
     first = segments[0]
     checkpoints.append((
@@ -487,13 +554,21 @@ def render_edl_timeline(
         [(f"{first['source_name']} {first['beat']}".strip(), *frame_ref(first, edge_pad))],
     ))
 
-    for a, b in zip(segments, segments[1:]):
-        t = out_time(b, 0.0)
+    for a, b in zip(segments, segments[1:], strict=False):
+        overlap = a["transition_after"]
+        t = out_time(b, overlap / 2 if overlap else 0.0)
+        label = "CROSSFADE" if overlap else "CUT"
+        if overlap:
+            a_local = max(0.0, a["duration"] - overlap / 2 - edge_pad)
+            b_local = min(b["duration"], overlap / 2 + edge_pad)
+        else:
+            a_local = max(0.0, a["duration"] - edge_pad)
+            b_local = edge_pad
         checkpoints.append((
-            f"CUT @ {t:.2f}s",
+            f"{label} @ {t:.2f}s",
             [
-                (f"{a['source_name']} out", *frame_ref(a, max(0.0, a["duration"] - edge_pad))),
-                (f"{b['source_name']} in", *frame_ref(b, edge_pad)),
+                (f"{a['source_name']} out", *frame_ref(a, a_local)),
+                (f"{b['source_name']} in", *frame_ref(b, b_local)),
             ],
         ))
 
@@ -519,10 +594,18 @@ def render_edl_timeline(
 
         # Pull every frame first so the layout can be measured before drawing.
         panels: list[tuple[str, list[tuple[str, Image.Image | None]]]] = []
+        frame_limits: dict[Path, float | None] = {}
         for ci, (label, refs) in enumerate(checkpoints):
             shots: list[tuple[str, Image.Image | None]] = []
             for si, (caption, video, t) in enumerate(refs):
-                path = grab_frame(video, t, tmp_dir / f"c{ci:03d}_{si}.jpg")
+                if video not in frame_limits:
+                    frame_limits[video] = frame_sample_limit(video)
+                path = grab_frame(
+                    video,
+                    t,
+                    tmp_dir / f"c{ci:03d}_{si}.jpg",
+                    last_frame_time=frame_limits[video],
+                )
                 img = _fit(Image.open(path).convert("RGB"), thumb_h) if path else None
                 shots.append((caption, img))
             panels.append((label, shots))

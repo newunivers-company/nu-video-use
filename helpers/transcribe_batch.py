@@ -1,4 +1,4 @@
-"""Batch-transcribe every video in a directory with 4 parallel workers.
+"""Batch-transcribe media in a directory with 4 parallel workers.
 
 Walks <videos_dir> for common video extensions, runs ElevenLabs Scribe on
 each, writes transcripts to <videos_dir>/edit/transcripts/<name>.json.
@@ -15,31 +15,128 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from transcribe import load_api_key, transcribe_one
-from transcript_cache import (
-    assign_source_ids,
-    cache_status,
-    needs_diarization,
-    needs_event_detection,
-    transcription_config,
-    write_sources_manifest,
-)
-
-
-VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm"}
-
-
-def find_videos(videos_dir: Path) -> list[Path]:
-    videos = sorted(
-        p for p in videos_dir.iterdir()
-        if p.is_file() and p.suffix.lower() in VIDEO_EXTS
+try:
+    from transcribe import call_scribe, extract_audio, load_api_key, transcribe_one
+    from transcript_cache import (
+        assign_source_ids,
+        atomic_write_json,
+        cache_status,
+        fingerprints_match,
+        needs_diarization,
+        needs_event_detection,
+        source_fingerprint,
+        transcription_config,
+        write_sources_manifest,
     )
-    return videos
+except ImportError:
+    from helpers.transcribe import call_scribe, extract_audio, load_api_key, transcribe_one
+    from helpers.transcript_cache import (
+        assign_source_ids,
+        atomic_write_json,
+        cache_status,
+        fingerprints_match,
+        needs_diarization,
+        needs_event_detection,
+        source_fingerprint,
+        transcription_config,
+        write_sources_manifest,
+    )
+
+
+VIDEO_EXTS = {
+    ".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm",
+    ".mts", ".m2ts", ".mxf", ".ts", ".wmv", ".flv",
+}
+AUDIO_EXTS = {".m4a", ".mp3", ".wav", ".flac", ".aac", ".ogg", ".opus"}
+MEDIA_EXTS = VIDEO_EXTS | AUDIO_EXTS
+
+
+def read_quality_provider_cache(
+    path: Path,
+    source: Path,
+    language: str,
+) -> dict | None:
+    try:
+        cached = json.loads(path.read_text(encoding="utf-8"))
+        fingerprint = source_fingerprint(source)
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(cached, dict):
+        return None
+    if cached.get("language") != language or not fingerprints_match(
+        cached.get("source_fingerprint"), fingerprint
+    ):
+        return None
+    payload = cached.get("transcript")
+    if not isinstance(payload, dict) or not str(payload.get("text") or "").strip():
+        return None
+    return payload
+
+
+def write_quality_provider_cache(
+    path: Path,
+    source: Path,
+    source_id: str,
+    language: str,
+    payload: dict,
+) -> None:
+    atomic_write_json(path, {
+        "document_type": "nu_video_use_quality_provider_checkpoint",
+        "schema_version": "1.0",
+        "source_id": source_id,
+        "language": language,
+        "source_fingerprint": source_fingerprint(source),
+        "transcript": payload,
+    })
+
+
+def _inside(path: Path, directory: Path) -> bool:
+    try:
+        path.resolve().relative_to(directory.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def find_videos(
+    videos_dir: Path,
+    *,
+    recursive: bool = True,
+    edit_dir: Path | None = None,
+) -> list[Path]:
+    """Discover transcribable media without re-ingesting generated renders.
+
+    Recursive discovery is the production default because camera/day folders
+    are common.  If the project edit directory sits below ``videos_dir``, all
+    generated content is excluded except the intentional ``edit/downloads``
+    ingest area.
+    """
+    root = videos_dir.resolve()
+    iterator = root.rglob("*") if recursive else root.iterdir()
+    resolved_edit = edit_dir.resolve() if edit_dir is not None else None
+    downloads = (resolved_edit / "downloads") if resolved_edit is not None else None
+    media: list[Path] = []
+    for candidate in iterator:
+        if not candidate.is_file() or candidate.suffix.lower() not in MEDIA_EXTS:
+            continue
+        try:
+            relative = candidate.relative_to(root)
+        except ValueError:
+            continue
+        if any(part.startswith(".") for part in relative.parts):
+            continue
+        if resolved_edit is not None and _inside(candidate, resolved_edit):
+            if downloads is None or not _inside(candidate, downloads):
+                continue
+        media.append(candidate.resolve())
+    return sorted(media, key=lambda path: str(path).casefold())
 
 
 def main() -> None:
@@ -53,12 +150,19 @@ def main() -> None:
     )
     ap.add_argument("--workers", type=int, default=4, help="Parallel workers (default: 4)")
     ap.add_argument(
+        "--no-recursive",
+        action="store_true",
+        help="Only inspect files directly inside videos_dir (default: recursive, while excluding generated edit outputs)",
+    )
+    ap.add_argument(
         "--engine",
         default="scribe",
-        choices=["scribe", "local", "whisperx", "qwen3"],
+        choices=["scribe", "local", "quality", "whisperx", "qwen3"],
         help="scribe = hosted ElevenLabs (billed per audio hour; speaker labels "
              "and audio events included). "
              "local = route by language (zh/ja→qwen3, else whisperx). "
+             "quality = billed Scribe text + Qwen alignment for ko/zh/ja, "
+             "WhisperX for other languages. "
              "whisperx/qwen3 force one engine. Local engines are free and offline; "
              "add --diarize for speaker labels.",
     )
@@ -110,6 +214,9 @@ def main() -> None:
     )
     args = ap.parse_args()
 
+    if args.engine == "quality" and args.language is not None:
+        sys.exit("--engine quality performs per-source language detection; omit --language")
+
     videos_dir = args.videos_dir.resolve()
     if not videos_dir.is_dir():
         sys.exit(f"not a directory: {videos_dir}")
@@ -117,9 +224,10 @@ def main() -> None:
     edit_dir = (args.edit_dir or (videos_dir / "edit")).resolve()
     (edit_dir / "transcripts").mkdir(parents=True, exist_ok=True)
 
-    videos = find_videos(videos_dir)
+    videos = find_videos(
+        videos_dir, recursive=not args.no_recursive, edit_dir=edit_dir)
     if not videos:
-        sys.exit(f"no videos found in {videos_dir}")
+        sys.exit(f"no supported media found in {videos_dir}")
 
     source_ids = assign_source_ids(videos, edit_dir)
     manifest = write_sources_manifest(edit_dir, source_ids)
@@ -129,18 +237,33 @@ def main() -> None:
         return edit_dir / "transcripts" / f"{source_ids[video]}.json"
 
     local_api = None
+    auto_detect_route = False
     if args.engine == "scribe":
         selected_engine = "scribe"
         model_name = "scribe_v1"
     else:
-        from asr_local import (OUT_OF_PROCESS, diarize_many, select_engine,
-                               separate_many, tag_events_many, transcribe_many)
-
-        selected_engine = (
-            select_engine(args.language) if args.engine == "local" else args.engine
+        from asr_local import (
+            OUT_OF_PROCESS,
+            diarize_many,
+            select_engine,
+            separate_many,
+            tag_events_many,
+            transcribe_many,
+            transcribe_many_auto_routed,
         )
-        model_name = OUT_OF_PROCESS[selected_engine]["default_model"]
-        local_api = (diarize_many, separate_many, tag_events_many, transcribe_many)
+
+        auto_detect_route = args.engine in {"local", "quality"} and args.language is None
+        selected_engine = (
+            args.engine if auto_detect_route
+            else (select_engine(args.language) if args.engine == "local" else args.engine)
+        )
+        model_name = (
+            "auto" if auto_detect_route else OUT_OF_PROCESS[selected_engine]["default_model"]
+        )
+        local_api = (
+            diarize_many, separate_many, tag_events_many, transcribe_many,
+            transcribe_many_auto_routed,
+        )
 
     config = transcription_config(
         selected_engine,
@@ -148,6 +271,12 @@ def main() -> None:
         language=args.language,
         num_speakers=None,
         separate=args.separate if args.engine != "scribe" else False,
+        **({
+            "route": (
+                "hosted-ja-zh-ko-qwen-align" if args.engine == "quality"
+                else "detected-per-source"
+            )
+        } if auto_detect_route else {}),
     )
     if args.engine == "scribe":
         config["num_speakers"] = args.num_speakers
@@ -156,7 +285,8 @@ def main() -> None:
     already_cached = [v for v in videos if not args.refresh and statuses[v].reusable]
     pending = [v for v in videos if v not in already_cached]
 
-    print(f"found {len(videos)} videos ({len(already_cached)} cached, {len(pending)} to transcribe)")
+    print(f"found {len(videos)} media file(s) "
+          f"({len(already_cached)} cached, {len(pending)} to transcribe)")
     for video in videos:
         status = statuses[video]
         if status.state not in {"missing", "valid"}:
@@ -168,7 +298,8 @@ def main() -> None:
 
     if args.engine != "scribe":
         assert local_api is not None
-        diarize_many, separate_many, tag_events_many, transcribe_many = local_api
+        (diarize_many, separate_many, tag_events_many, transcribe_many,
+         transcribe_many_auto_routed) = local_api
         out_paths = [transcript_path(v) for v in pending]
 
         existing_diarize = [
@@ -193,16 +324,76 @@ def main() -> None:
         if pending:
             print(f"transcribing {len(pending)} files locally (one worker process)")
             t0 = time.time()
-            written = transcribe_many(
-                pending,
-                out_paths,
-                engine=selected_engine,
-                model_name=model_name,
-                language=args.language,
-                stems=stems,
-                source_ids=[source_ids[v] for v in pending],
-                cache_config=config,
-            )
+            if args.engine in {"local", "quality"} and args.language is None:
+                cjk_text_provider = None
+                if args.engine == "quality":
+                    api_key = load_api_key()
+
+                    def cjk_text_provider(
+                        sources: list[Path],
+                        source_ids: list[str],
+                        languages: list[str],
+                    ) -> list[dict]:
+                        cache_dir = edit_dir / ".quality-provider-cache"
+
+                        def one(source: Path, source_id: str, language: str) -> dict:
+                            checkpoint = cache_dir / f"{source_id}.json"
+                            cached = read_quality_provider_cache(
+                                checkpoint, source, language
+                            )
+                            if cached is not None:
+                                return cached
+                            with tempfile.TemporaryDirectory() as directory:
+                                audio = Path(directory) / f"{source.stem}.wav"
+                                extract_audio(source, audio)
+                                payload = call_scribe(
+                                    audio, api_key, language=language
+                                )
+                            write_quality_provider_cache(
+                                checkpoint,
+                                source,
+                                source_id,
+                                language,
+                                payload,
+                            )
+                            return payload
+
+                        results: list[dict | None] = [None] * len(sources)
+                        workers = max(1, min(args.workers, len(sources)))
+                        with ThreadPoolExecutor(max_workers=workers) as pool:
+                            futures = {
+                                pool.submit(one, source, source_id, language): index
+                                for index, (source, source_id, language) in enumerate(
+                                    zip(sources, source_ids, languages, strict=True)
+                                )
+                            }
+                            for future in as_completed(futures):
+                                results[futures[future]] = future.result()
+                        if any(result is None for result in results):
+                            raise RuntimeError(
+                                "hosted CJK provider returned an incomplete batch"
+                            )
+                        return [result for result in results if result is not None]
+
+                written = transcribe_many_auto_routed(
+                    pending,
+                    out_paths,
+                    source_ids=[source_ids[v] for v in pending],
+                    cache_config=config,
+                    stems=stems,
+                    cjk_text_provider=cjk_text_provider,
+                )
+            else:
+                written = transcribe_many(
+                    pending,
+                    out_paths,
+                    engine=selected_engine,
+                    model_name=model_name,
+                    language=args.language,
+                    stems=stems,
+                    source_ids=[source_ids[v] for v in pending],
+                    cache_config=config,
+                )
             print(f"\ndone in {time.time() - t0:.1f}s  ({len(written)}/{len(pending)} written)")
         else:
             print("transcription cache is current")

@@ -9,7 +9,8 @@ Two modes:
      per-clip correction. Samples N frames via ffmpeg, computes mean brightness,
      RMS contrast, saturation. Emits a bounded filter string that corrects
      under-exposure, flatness, and mild desaturation without applying any
-     creative color shift. All adjustments capped at ±8% on any axis.
+     creative color shift. Contrast/saturation stay within ±8%; gamma lift is
+     capped at +10% for materially underexposed footage.
 
      The goal is "make it look clean without looking graded". Never applies
      creative LUTs, teal/orange splits, or filmic curves. For creative looks,
@@ -33,7 +34,6 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-
 
 PRESETS: dict[str, str] = {
     # Subtle baseline — barely perceptible cleanup. No color shift.
@@ -221,8 +221,8 @@ def auto_grade_for_clip(
 ) -> tuple[str, dict[str, float]]:
     """Analyze a clip range and emit a subtle per-clip correction filter.
 
-    Returns (filter_string, stats_dict). The filter is bounded to ±8% on any axis
-    and applies NO color shift. It only addresses:
+    Returns (filter_string, stats_dict). Contrast/saturation are bounded to ±8%,
+    gamma lift is capped at +10%, and NO color shift is applied. It only addresses:
       - Underexposure (lift gamma slightly if too dark)
       - Flatness (tiny contrast boost if range is narrow)
       - Desaturation (tiny sat boost if extremely flat)
@@ -249,7 +249,7 @@ def auto_grade_for_clip(
     sat_mean = stats["sat_mean"]
 
     # ------ Decision rules ---------------------------------------------------
-    # All caps bounded to ±8%. Target "clean, not graded".
+    # Bounded corrections only. Target "clean, not graded".
 
     # Contrast: target y_range ≈ 0.72. Boost gently if flat, never reduce.
     contrast_adj = 1.0
@@ -301,7 +301,7 @@ def auto_grade_for_clip(
         filter_string = "eq=" + ":".join(eq_parts)
 
     if verbose:
-        print(f"  auto-grade stats:")
+        print("  auto-grade stats:")
         print(f"    y_mean={y_mean:.3f}  y_range={y_range:.3f}  sat_mean={sat_mean:.3f}")
         print(f"    → contrast={contrast_adj:.3f}  gamma={gamma_adj:.3f}  sat={sat_adj:.3f}")
         print(f"    → filter: {filter_string or '(empty)'}")

@@ -20,7 +20,7 @@ description: Edit any video by conversation. Transcribe, cut, color grade, gener
 These are the things where deviation produces silent failures or broken output. They are not taste, they are correctness. Memorize them.
 
 1. **Subtitles are applied LAST in the filter chain**, after every overlay. Otherwise overlays hide captions. Silent failure.
-2. **Per-segment extract → lossless `-c copy` concat**, not single-pass filtergraph. Otherwise you double-encode every segment when overlays are added.
+2. **Per-segment extract → lossless `-c copy` concat**, not single-pass filtergraph. Otherwise you double-encode every segment when overlays are added. PCM intermediates use MOV with a frame-exact video timescale and must not use `-shortest`; picture and faded PCM are trimmed/padded to the same nearest-frame duration. Millisecond Matroska timestamps or unequal segment stream lengths created VFR boundary gaps and a false 120fps output on 24fps edits.
 3. **30ms audio fades at every segment boundary** (`afade=t=in:st=0:d=0.03,afade=t=out:st={dur-0.03}:d=0.03`). Otherwise audible pops at every cut.
 4. **Overlays use `setpts=PTS-STARTPTS+T/TB`** to shift the overlay's frame 0 to its window start. Otherwise you see the middle of the animation during the overlay window.
 5. **Master SRT uses output-timeline offsets**: `output_time = word.start - segment_start + segment_offset`. Otherwise captions misalign after segment concat.
@@ -46,6 +46,8 @@ The skill lives in `video-use/`. User footage lives wherever they put it. All se
     ├── takes_packed.md          ← phrase-level transcripts, the LLM's primary reading view
     ├── edl.json                 ← cut decisions
     ├── sources.json             ← stable source IDs, paths, and fingerprints
+    ├── inventory-report.json    ← ffprobe inventory and unreadable-source gate
+    ├── project-run.json         ← resumable stage results and next action
     ├── transcripts/<name>.json  ← cached raw Scribe JSON
     ├── animations/slot_<id>/    ← per-animation source + render + reasoning
     ├── clips_graded/            ← per-segment extracts with grade + fades
@@ -73,8 +75,9 @@ Helpers (`helpers/transcribe.py`, `helpers/render.py`, etc.) live alongside this
 ## Helpers
 
 - **`ingest.py <url> [<url> ...]`** — safe `yt-dlp` wrapper for online sources. Defaults to `edit/downloads`, no playlists, max 1080p/2 GB, and blocks local/private-network targets. Writes `ingest-manifest.json` with provenance. Use `--start` / `--end` for a section or `--audio-only` for M4A.
+- **`inventory.py <sources_dir> --edit-dir <edit>`** — recursively discovers local and downloaded media, excludes generated edit outputs, ffprobes every source, and merges a portable `sources.json`. Use `--prune` when the scan is the authoritative complete dataset.
 - **`transcribe.py <video>`** — single-file Scribe call. `--num-speakers N` and `--language <iso>` optional. Cached.
-- **`transcribe_batch.py <videos_dir>`** — batch transcription. `--engine scribe` (default, hosted) or `--engine local` (offline, free). Same `--language` / `--num-speakers` flags. See **Transcription engines** below.
+- **`transcribe_batch.py <videos_dir>`** — batch transcription. `--engine scribe` (default, hosted), `--engine local` (offline/free), or `--engine quality` (billed Scribe text for Japanese/Chinese/Korean plus local Qwen alignment; WhisperX elsewhere). Same `--language` / `--num-speakers` flags except quality mode always detects per source. See **Transcription engines** below.
 - **`asr_local.py <video>`** — single-file local transcription, same output schema as Scribe.
 - **`pack_transcripts.py --edit-dir <dir>`** — `transcripts/*.json` → `takes_packed.md` (phrase-level, break on silence ≥ 0.5s).
 - **`timeline_view.py <video> <start> <end>`** — filmstrip + waveform PNG. On-demand visual drill-down. **Not a scan tool** — use it at decision points, not constantly.
@@ -83,16 +86,20 @@ Helpers (`helpers/transcribe.py`, `helpers/render.py`, etc.) live alongside this
 - **`verify.py <edl.json> --rendered <out.mp4>`** — machine self-eval. Exits non-zero on failure. Checks duration, A/V drift, black frames at cuts, audio pops, caption visibility, delivery spec, loudness. Run this **before** looking at anything.
 - **`validate_edl.py <edl.json>`** — render preflight. Checks schema, source ranges, word-level timestamps, cuts inside words, 30–200ms padding, overlay timing, paths, and output location. `render.py` invokes it automatically.
 - **`grade.py <in> -o <out>`** — ffmpeg filter chain grade. **Auto-analysis is the default mode**; `--preset <name>` for a fixed look, `--filter '<raw>'` for custom, `--analyze <clip>` to see what auto would do without writing a file, `--list-presets` to dump them all.
+- **`release_check.py`** — maintainer-only local release gate. Runs lock, compile, Ruff, branch-coverage, diff, real ffmpeg E2E, build, and clean-wheel checks from a repository checkout.
+- **`project.py run <sources_dir>`** — stateful production gate. Runs inventory → transcription → pack, stops for EDL approval when needed, then validate → render → verify → rendered timeline. Writes `project-run.json`, automatically reuses unchanged successful preparation stages, and stops at the first failed gate.
+- **`rebase_project.py <edit> --old-root <old> --new-root <new>`** — converts legacy absolute source/transcript/EDL paths after a project move. New manifests already use relative paths.
 
 An installed checkout also exposes these helpers through `video-use <command>`.
 Run `video-use doctor` after setup to verify the required toolchain without
-calling a paid API or loading a model.
+calling a paid API or loading a model. Use `doctor --deep --project-dir <dir>`
+when local ASR imports/CUDA and project storage must also be proven.
 
 For animations, create `<edit>/animations/slot_<id>/` with `Bash` and spawn a sub-agent via the `Agent` tool.
 
 ## The process
 
-1. **Inventory.** For online sources, run `video-use ingest <url> --output-dir <videos_dir>/edit/downloads` first and retain its provenance manifest. `ffprobe` every source. `transcribe_batch.py` on the directory; it writes collision-safe IDs to `sources.json`. `pack_transcripts.py` produces `takes_packed.md`. Sample one or two `timeline_view`s for a visual first impression.
+1. **Inventory.** For online sources, run `video-use ingest <url> --output-dir <videos_dir>/edit/downloads` first and retain its provenance manifest. Run `video-use inventory <videos_dir> --edit-dir <videos_dir>/edit --prune`; it recursively includes the downloads area, excludes generated edit outputs, ffprobes every source, and writes collision-safe portable IDs to `sources.json`. `transcribe_batch.py` uses the same discovery contract. `pack_transcripts.py` refuses missing/stale source transcripts and excludes orphans before producing `takes_packed.md`. Sample one or two `timeline_view`s for a visual first impression.
 2. **Pre-scan for problems.** One pass over `takes_packed.md` to note verbal slips, obvious mis-speaks, or phrasings to avoid. Plain list, feed into the editor brief.
 3. **Converse.** Describe what you see in plain English. Ask questions *shaped by the material*. Collect: content type, target length/aspect, aesthetic/brand direction, pacing feel, must-preserve moments, must-cut moments, animation and grade preferences, subtitle needs. Do not use a fixed checklist — the right questions are different every time.
 4. **Propose strategy.** 4–8 sentences: shape, take choices, cut direction, animation plan, grade direction, subtitle style, length estimate. **Wait for confirmation.**
@@ -116,6 +123,29 @@ For animations, create `<edit>/animations/slot_<id>/` with `Bash` and spawn a su
 
    Only add this after you have looked and decided. It is a record that you saw it, not a way to make the checker quiet.
 8. **Iterate + persist.** Natural-language feedback, re-plan, re-render. Never re-transcribe. Final render on confirmation. Append to `project.md`.
+9. **Archive experiment evidence.** If this work is a benchmark, provider probe,
+   paid hosted call, actual-model inference, or smoke/E2E experiment, keep all
+   inputs, outputs, logs, reports, and failure evidence in one dedicated
+   experiment directory. Whether the run passes or fails, finish with
+   `video-use archive-experiment <experiment-dir> --experiment-id <stable-id>`.
+   The default required destination is
+   `/mnt/newunivers-sdb/nu-video-use/experiments`. Confirm the JSON receipt says
+   `verified: true` and retain its snapshot path and tree SHA-256 in the result
+   report. An archive failure means the experiment is incomplete: report it and
+   do not claim the run is fully preserved. Re-running the archive command is
+   safe because unchanged content is deduplicated and changed content becomes a
+   new immutable snapshot. Do not automatically upload ordinary production
+   footage unless it is explicitly in experiment scope or the operator has
+   authorized that transfer.
+
+   For a newly launched command, use
+   `video-use experiment run <experiment-dir> --experiment-id <stable-id> -- <command>`
+   so stdout, stderr, exit status, and failure evidence are finalized before
+   archiving. A NAS outage must create a verified local pending snapshot and
+   still leave the experiment incomplete. Run `video-use experiment retry`,
+   then `video-use archive-audit`; use `archive-audit --verify` for a full NAS
+   payload re-hash. Prove restore-readiness with
+   `video-use restore-experiment <snapshot> <new-directory>`.
 
 ## Cut craft (techniques)
 
@@ -132,12 +162,19 @@ For animations, create `<edit>/animations/slot_<id>/` with `Bash` and spawn a su
 Scribe is the default and needs no setup. There is also a local path for when the quota runs out, the material is confidential, or the volume makes per-hour billing hurt.
 
 ```bash
+transcribe_batch.py <dir> --engine local                          # detect per source
 transcribe_batch.py <dir> --engine local --language ko            # offline
+transcribe_batch.py <dir> --engine quality                        # billed JA/ZH/KO text, local timing
 transcribe_batch.py <dir> --engine local --language ko \
     --diarize --num-speakers 2 --detect-events                    # + speakers + (laughs)
 ```
 
 Local engines run in **separate interpreters** under `~/asr-lab/envs/`, because they pin incompatible torch versions and because most sessions should not have to install a CUDA stack at all. `install.md` covers the setup.
+
+With no `--language`, local mode runs a WhisperX detection pass for every
+source and reroutes each detected unspaced-CJK file through Qwen3 before any
+reusable transcript is published. A failed reroute therefore cannot leave an
+unsafe WhisperX cache entry behind. An explicit language skips detection.
 
 **`--engine local` routes by language, and the routing is mechanical, not a preference:**
 
@@ -148,6 +185,24 @@ Local engines run in **separate interpreters** under `~/asr-lab/envs/`, because 
 
 Override with `--engine whisperx` / `--engine qwen3` when you have a reason.
 
+**`--engine quality` replaces Japanese/Chinese/Korean text with Hosted Scribe
+before Qwen alignment.** It records the provider request
+ID, submitted duration, billing basis, text source, and aligner revision. Treat
+it as hosted egress for policy and cost purposes. Use it only when the measured
+text-quality gain justifies paid calls.
+
+Every local result is checked for finite, positive-duration, monotonic word
+timestamps before it can enter the reusable cache. Qwen timestamp quantization
+can give a very short token zero width; the worker borrows at most 40ms from an
+adjacent token or the audio tail, records `_engine.timestamp_repairs`, and
+rejects the result if it still cannot establish a safe boundary.
+
+All new transcripts expose a canonical primary `language_code` (`eng`/`jpn`/
+`zho` become `en`/`ja`/`zh`) while retaining the provider value in `_engine`.
+Local results retain model/aligner revisions, duration and RTF. Hosted Scribe
+results retain request/trace IDs when returned, latency, submitted duration,
+and an explicit billing status; exact cost remains null when the API omits it.
+
 **What the local path does not give you for free:**
 
 - **Speaker labels** need `--diarize` (SpeechBrain ECAPA embeddings + clustering). The clustering is accurate — but only when you tell it how many speakers there are. Automatic speaker-count estimation was measured as unreliable on phrases around a second long: no distance threshold in 0.45–0.95 got three test clips right simultaneously. **Pass `--num-speakers` whenever the footage makes it obvious.**
@@ -157,11 +212,16 @@ Override with `--engine whisperx` / `--engine qwen3` when you have a reason.
 
 ## The packed transcript (primary reading view)
 
-`pack_transcripts.py` reads all `transcripts/*.json` and produces one markdown file where each take is a list of phrase-level lines, each prefixed with its `[start-end]` time range. Phrases break on any silence ≥ 0.5s OR speaker change. This is the artifact the editor sub-agent reads to pick cuts — it gives word-boundary precision from text alone at 1/10 the tokens of raw JSON.
+`pack_transcripts.py` reads inventory-matched `transcripts/*.json` and produces one markdown file where each take is a list of phrase-level lines, each prefixed with its `[start-end]` time range. Phrases break on any silence ≥ 0.5s OR speaker change. This is the artifact the editor sub-agent reads to pick cuts — it gives word-boundary precision from text alone at 1/10 the tokens of raw JSON.
+
+When `sources.json` exists, pack reads only transcripts belonging to that
+inventory. Missing or fingerprint-stale transcripts are errors; orphan JSON is
+reported and excluded. The header calls its duration a **speech span** because
+it measures first-to-last speech rather than the source container duration.
 
 Example line:
 ```
-## C0103  (duration: 43.0s, 8 phrases)
+## C0103  (speech span: 43.0s, 8 phrases)
   [002.52-005.36] S0 Ninety percent of what a web agent does is completely wasted.
   [006.08-006.74] S0 We fixed this.
 ```
@@ -211,7 +271,7 @@ Your job is to **reason about the image**, not apply a preset. Look at a frame (
 
 Mental model is ASC CDL. Per channel: `out = (in * slope + offset) ** power`, then global saturation. `slope` → highlights, `offset` → shadows, `power` → midtones.
 
-**`auto` is the default and usually the right answer.** Set `"grade": "auto"` in the EDL and `render.py` analyzes **each segment range separately** (`signalstats` → mean luma, luma range, mean saturation) and emits a bounded per-segment correction. Every axis is hard-clamped to ±8% and **no hue shift is ever applied** — the goal is "clean, not graded". This is what fixes one take being slightly darker than the next without making the video look like it went through a filter. Inspect what it would do with `grade.py --analyze <clip>`.
+**`auto` is the default and usually the right answer.** Set `"grade": "auto"` in the EDL and `render.py` analyzes **each segment range separately** (`signalstats` → mean luma, luma range, mean saturation) and emits a bounded per-segment correction. Contrast and saturation stay within ±8%; gamma lift is capped at +10% for materially underexposed footage, and **no hue shift is ever applied** — the goal is "clean, not graded". This is what fixes one take being slightly darker than the next without making the video look like it went through a filter. Inspect what it would do with `grade.py --analyze <clip>`.
 
 **Example filter chains** (`grade.py --list-presets`; use them as starting points or mix your own):
 
@@ -360,6 +420,8 @@ Sources with no audio track (B-roll, screen captures, exported animations) get a
   "sources": {"C0103": "/abs/path/C0103.MP4", "C0108": "/abs/path/C0108.MP4"},
   "ranges": [
     {"source": "C0103", "start": 2.42, "end": 6.85,
+     "speed": 1.0, "crop": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+     "audio_gain_db": -2.0, "transition": {"type": "cut"},
      "beat": "HOOK", "quote": "...", "reason": "Cleanest delivery, stops before slip at 38.46."},
     {"source": "C0108", "start": 14.30, "end": 28.90,
      "beat": "SOLUTION", "quote": "...", "reason": "Only take without the false start."}
@@ -370,12 +432,16 @@ Sources with no audio track (B-roll, screen captures, exported animations) get a
   "overlays": [
     {"file": "animations/slot_1/render.mp4", "start_in_output": 0.0, "duration": 5.0}
   ],
+  "audio_tracks": [
+    {"file": "audio/music.wav", "source_start": 3.0,
+     "start_in_output": 0.0, "duration": 20.0, "gain_db": -14.0}
+  ],
   "subtitles": "master.srt",
   "total_duration_s": 87.4
 }
 ```
 
-`grade` is `"auto"` (default, per-segment analysis), a preset name, or a raw ffmpeg filter. `output` is optional — omit it to inherit the first source's orientation and frame rate. `subtitle_style` is optional — omit it to let the script of the transcript pick the font, chunking and case. `overlays` are rendered animation clips. `subtitles` is optional and applied LAST.
+`grade` is `"auto"` (default, per-segment analysis), a preset name, or a raw ffmpeg filter. `output` is optional — omit it to inherit the first source's orientation and frame rate. Range `speed` is 0.25–4.0 and changes both image, audio, subtitle timing, and output duration. `crop` is validated against the source dimensions; `audio_gain_db` and `mute` are baked into the segment. `audio_tracks` independently trim, place, and mix music or narration. `subtitle_style` is optional — omit it to let the script of the transcript pick the font, chunking and case. `overlays` are rendered animation clips. `subtitles` is optional and applied LAST. `transition` accepts `{ "type": "cut" }` or `{ "type": "crossfade", "duration": 0.25 }`; the latter overlaps video and audio and reduces total duration by its bounded 0.05–2.0 second duration. Unsupported transitions fail preflight instead of silently degrading.
 
 All relative paths are resolved from the directory containing `edl.json`. Since
 the normal EDL lives at `<videos_dir>/edit/edl.json`, use `animations/...` and
@@ -385,6 +451,12 @@ the normal EDL lives at `<videos_dir>/edit/edl.json`, use `animations/...` and
 ambience tail may acknowledge only the padding finding with
 `"accept": ["cut_padding"]`; source overruns, cuts inside words, and outputs
 outside `edit/` can never be accepted away.
+
+Every source used by a range requires a matching transcript by default. A
+genuinely untranscribed visual/B-roll segment must declare the decision at the
+EDL root with `"allow_untranscribed": true`; this produces a visible warning
+and permits subtitle generation to skip only those segments. When
+`sources.json` exists, EDL IDs, paths, and fingerprints must match it.
 
 ## Memory — `project.md`
 
@@ -418,3 +490,12 @@ Things that consistently fail regardless of style:
 - **Editing before confirming the strategy.** Never.
 - **Re-transcribing cached sources.** Immutable outputs of immutable inputs.
 - **Assuming what kind of video it is.** Look first, ask second, edit last.
+
+<!-- nu-skill-execution-contract:v1 -->
+
+## Verification
+
+- Confirm every required deliverable is present, non-empty, and matches its declared format or schema.
+- Check referenced paths, commands, and claims against the captured evidence.
+- Distinguish dry-run, mock, sandbox, and live evidence; record commands and exit status when execution occurs.
+- Do not mark the task complete while required evidence or review remains missing.

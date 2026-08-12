@@ -1,0 +1,24 @@
+{
+  "_about": {
+    "kind": "template_not_ground_truth",
+    "language": "ko",
+    "description": "Original example text showing the required fields. Do not use for scoring.",
+    "license": "CC0-1.0",
+    "annotators": 0,
+    "adjudicated_at": null
+  },
+  "clips": {
+    "ko_example_001": {
+      "text": "오늘 회의는 오후 세 시에 시작합니다.",
+      "confidence": "example",
+      "source_uri": null,
+      "media_sha256": null,
+      "consent_or_provenance": "No media is attached; template only.",
+      "speech_origin": "human",
+      "language": "ko",
+      "conditions": ["clean"],
+      "speaker_count": 1,
+      "longest_pause_s": 0.0
+    }
+  }
+}

@@ -47,7 +47,11 @@ If the repo is already there, `git pull --ff-only` and continue.
 command -v uv >/dev/null && uv sync || pip install -e .
 ```
 
-`pyproject.toml` lists `requests`, `pillow`, `numpy` — deliberately small, so a cold install is seconds rather than minutes. It installs the `video-use` command; direct `python helpers/<name>.py` invocation remains supported. `uv sync --extra dev` additionally installs `pytest` for the regression suite in `tests/`.
+`pyproject.toml` lists `requests`, `pillow`, `numpy` — deliberately small, so a cold install is seconds rather than minutes. It installs the `video-use` command; direct `python helpers/<name>.py` invocation remains supported. `uv sync --extra dev` additionally installs pytest, pytest-cov, and Ruff for the regression and release gates.
+
+A wheel install is the headless CLI distribution. Registering the full agent
+skill still requires the repository checkout because `SKILL.md`, animation
+templates, and visual assets intentionally live beside the Python package.
 
 ### 3. Install ffmpeg (+ optional yt-dlp)
 
@@ -93,7 +97,8 @@ If you can't tell which agent you're in, ask the user once: "which agent am I ru
 
 ### 5. ElevenLabs API key
 
-Scribe (ElevenLabs) does all transcription. Without a key, nothing transcribes.
+Scribe (ElevenLabs) is the hosted default. Without a key, hosted transcription
+is unavailable; the separately installed local WhisperX/Qwen routes still work.
 
 1. Check existing state in this order and stop at the first hit:
 
@@ -138,6 +143,7 @@ Run one real thing. Prefer the lightest verification that still proves the pipel
 
 ```bash
 video-use doctor
+video-use doctor --deep --project-dir /path/to/a/project   # local ASR sessions
 video-use ingest --help >/dev/null && echo "ingest OK"
 video-use timeline --help >/dev/null && echo "helpers OK"
 ffprobe -version | head -1
@@ -163,16 +169,23 @@ The engines pin incompatible torch versions (WhisperX forces `torch==2.8`, which
 ```bash
 # WhisperX — ko/en and other space-separated scripts
 uv venv --python 3.12 ~/asr-lab/envs/whisperx
-VIRTUAL_ENV=~/asr-lab/envs/whisperx uv pip install whisperx
+uv pip install --python ~/asr-lab/envs/whisperx/bin/python \
+  -r asr-env/whisperx.lock.txt
 
 # Qwen3-ASR — zh/ja, plus speaker labelling and audio events
 uv venv --python 3.13 ~/asr-lab/envs/qwen
-VIRTUAL_ENV=~/asr-lab/envs/qwen uv pip install torch torchaudio --torch-backend=cu128
-VIRTUAL_ENV=~/asr-lab/envs/qwen uv pip install 'transformers>=5.13' accelerate \
-    soundfile librosa soynlp nagisa speechbrain scikit-learn
+uv pip install --python ~/asr-lab/envs/qwen/bin/python \
+  'torch==2.11.0' 'torchaudio==2.11.0' --torch-backend=cu128
+uv pip install --python ~/asr-lab/envs/qwen/bin/python -r asr-env/qwen.lock.txt
 ```
 
 `helpers/asr_local.py` finds these by default; `VIDEO_USE_WHISPERX_PYTHON` and `VIDEO_USE_QWEN_PYTHON` override the paths. A CUDA GPU is expected — CPU works but is slow enough to be impractical for anything beyond a test clip.
+
+Package versions are recorded in `asr-env/*.lock.txt`; default Hugging Face
+model/aligner commits and torchaudio aligner bundle versions are pinned in
+`helpers/asr_models.json`. Change them together and require a new ASR
+regression report. Omitting `--language` performs per-source detection and
+publishes only the selected engine's aligned result.
 
 Verify:
 

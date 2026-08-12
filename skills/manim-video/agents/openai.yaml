@@ -1,0 +1,4 @@
+interface:
+  display_name: "Manim Video"
+  short_description: "Production pipeline for mathematical and technical animations..."
+  default_prompt: "Use $manim-video to Production pipeline for mathematical and technical animations using Manim Community Edition."

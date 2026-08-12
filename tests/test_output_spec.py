@@ -9,9 +9,7 @@ reaches the encoder, and that pinning needs tests of its own.
 from __future__ import annotations
 
 import pytest
-
 import render
-
 
 # -------- Canvas derivation --------------------------------------------------
 
@@ -49,6 +47,13 @@ def test_fractional_ntsc_fps_is_not_rounded():
     fps = render.parse_fps("30000/1001")
     assert str(fps) == "30000/1001"
     assert float(fps) == pytest.approx(29.97002997)
+
+
+def test_ntsc_mov_timescale_stays_exact_without_exceeding_the_safe_mux_range():
+    fps = render.parse_fps("30000/1001")
+    timescale = render.video_track_timescale(fps)
+    assert timescale == fps.numerator
+    assert render.video_track_timescale(render.parse_fps(24)) == 12_288
 
 
 def test_edl_output_block_overrides_everything(edit_dir, landscape_clip):

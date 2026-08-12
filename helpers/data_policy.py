@@ -1,0 +1,57 @@
+"""Validate the small project-level rights, consent, and egress contract."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+
+def validate_data_policy(path: Path, *, engine: str) -> dict[str, Any]:
+    issues: list[dict[str, str]] = []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {
+            "path": str(path), "passed": False, "policy": None,
+            "issues": [{"code": "policy_invalid", "message": str(exc)}],
+        }
+    if not isinstance(payload, dict):
+        issues.append({"code": "policy_type", "message": "policy root must be an object"})
+        payload = {}
+    if payload.get("version") != 1:
+        issues.append({"code": "policy_version", "message": "policy version must be 1"})
+    if payload.get("rights_confirmed") is not True:
+        issues.append({
+            "code": "rights_unconfirmed",
+            "message": "rights_confirmed must be true before processing",
+        })
+    if payload.get("consent_status") not in {"confirmed", "not_required"}:
+        issues.append({
+            "code": "consent_unconfirmed",
+            "message": "consent_status must be confirmed or not_required",
+        })
+    external = payload.get("external_processing")
+    if external not in {"allowed", "local_only"}:
+        issues.append({
+            "code": "external_processing",
+            "message": "external_processing must be allowed or local_only",
+        })
+    if engine in {"scribe", "quality"} and external == "local_only":
+        issues.append({
+            "code": "egress_blocked",
+            "message": (
+                f"{engine} uploads audio to Scribe, but this project is marked local_only"
+            ),
+        })
+    if not isinstance(payload.get("retention"), str) or not payload.get("retention", "").strip():
+        issues.append({
+            "code": "retention_missing",
+            "message": "retention must describe how long source and generated data are kept",
+        })
+    return {
+        "path": str(path.resolve()),
+        "passed": not issues,
+        "policy": payload,
+        "issues": issues,
+    }

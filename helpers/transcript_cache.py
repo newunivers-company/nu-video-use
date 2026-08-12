@@ -22,8 +22,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+try:
+    from asr_contract import canonical_language_code
+except ImportError:
+    from helpers.asr_contract import canonical_language_code
 
-CACHE_SCHEMA_VERSION = 1
+CACHE_SCHEMA_VERSION = 2
 FINGERPRINT_SAMPLE_BYTES = 128 * 1024
 
 
@@ -37,10 +41,9 @@ class CacheStatus:
         return self.state in {"valid", "legacy"}
 
 
-def atomic_write_json(path: Path, payload: Any, *, indent: int | None = 2) -> None:
-    """Write JSON completely, fsync it, then atomically replace the destination."""
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write text completely, fsync it, then atomically replace the destination."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, ensure_ascii=False, indent=indent)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     tmp = Path(tmp_name)
     try:
@@ -51,6 +54,11 @@ def atomic_write_json(path: Path, payload: Any, *, indent: int | None = 2) -> No
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def atomic_write_json(path: Path, payload: Any, *, indent: int | None = 2) -> None:
+    """Serialize JSON and atomically replace the destination."""
+    atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=indent))
 
 
 def source_fingerprint(path: Path) -> dict[str, Any]:
@@ -76,6 +84,53 @@ def source_fingerprint(path: Path) -> dict[str, Any]:
     }
 
 
+def fingerprints_match(left: Any, right: Any) -> bool:
+    """Compare content identity while allowing mtime changes after a project copy."""
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    return (
+        left.get("size") == right.get("size")
+        and left.get("sample_sha256") == right.get("sample_sha256")
+    )
+
+
+def portable_path(path: Path, base_dir: Path) -> str:
+    """Return a path relative to a project directory whenever possible."""
+    resolved = path.expanduser().resolve()
+    base = base_dir.expanduser().resolve()
+    try:
+        return os.path.relpath(resolved, base)
+    except ValueError:
+        # Windows paths on different drives cannot be made relative.
+        return str(resolved)
+
+
+def resolve_portable_path(value: str, base_dir: Path) -> Path:
+    """Resolve new relative and legacy absolute manifest paths."""
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = base_dir / path
+    return path.resolve()
+
+
+def read_sources_manifest(edit_dir: Path) -> dict[str, dict[str, Any]]:
+    """Read a sources manifest, returning only well-formed source entries."""
+    manifest = edit_dir / "sources.json"
+    try:
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    sources = payload.get("sources") if isinstance(payload, dict) else None
+    if not isinstance(sources, dict):
+        return {}
+    return {
+        source_id: entry
+        for source_id, entry in sources.items()
+        if isinstance(source_id, str) and isinstance(entry, dict)
+        and isinstance(entry.get("path"), str)
+    }
+
+
 def transcription_config(
     engine: str,
     *,
@@ -88,7 +143,7 @@ def transcription_config(
     config: dict[str, Any] = {
         "engine": engine,
         "model": model,
-        "language": language,
+        "language": canonical_language_code(language),
         "num_speakers": num_speakers,
         "separate": bool(separate),
     }
@@ -101,11 +156,15 @@ def attach_cache_metadata(
     source: Path,
     source_id: str,
     config: dict[str, Any],
+    *,
+    base_dir: Path | None = None,
 ) -> dict:
     payload["_video_use"] = {
         "schema_version": CACHE_SCHEMA_VERSION,
         "source_id": source_id,
-        "source_path": str(source.resolve()),
+        "source_path": (
+            portable_path(source, base_dir) if base_dir is not None else str(source.resolve())
+        ),
         "source_fingerprint": source_fingerprint(source),
         "transcription": config,
     }
@@ -135,7 +194,7 @@ def cache_status(path: Path, source: Path, config: dict[str, Any]) -> CacheStatu
         current = source_fingerprint(source)
     except OSError as exc:
         return CacheStatus("invalid", f"source cannot be fingerprinted: {exc}")
-    if metadata.get("source_fingerprint") != current:
+    if not fingerprints_match(metadata.get("source_fingerprint"), current):
         return CacheStatus("source_changed", "source fingerprint changed")
     if metadata.get("transcription") != config:
         return CacheStatus("config_changed", "ASR configuration changed")
@@ -161,24 +220,20 @@ def assign_source_ids(sources: list[Path], edit_dir: Path | None = None) -> dict
     result: dict[Path, str] = {}
     used: set[str] = set()
     if edit_dir is not None:
-        manifest = edit_dir / "sources.json"
-        try:
-            previous = json.loads(manifest.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            previous = {}
-        previous_sources = previous.get("sources") or {}
-        if not isinstance(previous_sources, dict):
-            previous_sources = {}
+        previous_sources = read_sources_manifest(edit_dir)
         by_path = {
-            str(Path(entry["path"]).resolve()): source_id
+            str(resolve_portable_path(entry["path"], edit_dir)): source_id
             for source_id, entry in previous_sources.items()
-            if isinstance(entry, dict) and isinstance(entry.get("path"), str)
         }
         for source in sources:
             source_id = by_path.get(str(source.resolve()))
-            if source_id and source_id not in used:
+            if source_id:
                 result[source] = source_id
                 used.add(source_id)
+        # IDs belonging to sources outside this batch are reserved as well.  A
+        # second batch must merge into the inventory, not steal and overwrite
+        # an ID from the first batch.
+        used.update(previous_sources)
 
     for source in sources:
         if source in result:
@@ -195,39 +250,63 @@ def assign_source_ids(sources: list[Path], edit_dir: Path | None = None) -> dict
     return result
 
 
-def write_sources_manifest(edit_dir: Path, mapping: dict[Path, str]) -> Path:
+def write_sources_manifest(
+    edit_dir: Path,
+    mapping: dict[Path, str],
+    *,
+    merge: bool = True,
+    prune: bool = False,
+    metadata: dict[Path, dict[str, Any]] | None = None,
+) -> Path:
+    """Merge sources into the canonical, portable project inventory.
+
+    Earlier versions replaced ``sources.json`` on every batch and stored
+    absolute paths.  That lost sources when local and downloaded media were
+    transcribed separately and broke when a project directory moved.
+    """
     path = edit_dir / "sources.json"
+    edit_dir = edit_dir.resolve()
+    previous = read_sources_manifest(edit_dir) if merge else {}
+    merged = {source_id: dict(entry) for source_id, entry in previous.items()}
+    if prune:
+        keep = set(mapping.values())
+        merged = {source_id: entry for source_id, entry in merged.items() if source_id in keep}
+
+    # Remove an older ID for the exact same path if a caller intentionally
+    # supplies a replacement ID.
+    incoming_paths = {str(source.resolve()): source_id for source, source_id in mapping.items()}
+    for old_id, entry in list(merged.items()):
+        old_path = str(resolve_portable_path(entry["path"], edit_dir))
+        replacement = incoming_paths.get(old_path)
+        if replacement is not None and replacement != old_id:
+            del merged[old_id]
+
+    for source, source_id in mapping.items():
+        prior = dict(merged.get(source_id, {}))
+        prior.update({
+            "path": portable_path(source, edit_dir),
+            "fingerprint": source_fingerprint(source),
+        })
+        if metadata and source in metadata:
+            prior.update(metadata[source])
+        merged[source_id] = prior
+
     payload = {
-        "version": 1,
-        "sources": {
-            source_id: {
-                "path": str(source.resolve()),
-                "fingerprint": source_fingerprint(source),
-            }
-            for source, source_id in mapping.items()
-        },
+        "version": 2,
+        "path_base": "edit_dir",
+        "sources": dict(sorted(merged.items())),
     }
     atomic_write_json(path, payload)
     return path
 
 
 def source_id_from_manifest(video: Path, edit_dir: Path) -> str | None:
-    manifest = edit_dir / "sources.json"
-    if not manifest.exists():
-        return None
-    try:
-        payload = json.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
     target = video.resolve()
-    sources = payload.get("sources") or {}
-    if not isinstance(sources, dict):
-        return None
-    for source_id, entry in sources.items():
+    for source_id, entry in read_sources_manifest(edit_dir).items():
         try:
-            if Path(entry["path"]).resolve() == target:
+            if resolve_portable_path(entry["path"], edit_dir) == target:
                 return source_id
-        except (KeyError, TypeError, OSError):
+        except (KeyError, TypeError, OSError, ValueError):
             continue
     return None
 

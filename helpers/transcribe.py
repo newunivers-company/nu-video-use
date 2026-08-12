@@ -16,14 +16,31 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
+import hashlib
 import subprocess
 import sys
 import tempfile
 import time
+import wave
+from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
+
+try:
+    from asr_contract import (
+        canonical_language_code,
+        normalize_transcript_language,
+        normalize_zero_width_punctuation,
+        validate_word_timestamps,
+    )
+except ImportError:
+    from helpers.asr_contract import (
+        canonical_language_code,
+        normalize_transcript_language,
+        normalize_zero_width_punctuation,
+        validate_word_timestamps,
+    )
 
 try:
     from credentials import load_env_value
@@ -47,6 +64,34 @@ except ImportError:
 
 
 SCRIBE_URL = "https://api.elevenlabs.io/v1/speech-to-text"
+SCRIBE_RETRY_STATUSES = {408, 409, 429, 500, 502, 503, 504}
+SCRIBE_MAX_ATTEMPTS = 5
+
+
+def wav_duration(path: Path) -> float | None:
+    try:
+        with wave.open(str(path), "rb") as handle:
+            rate = handle.getframerate()
+            return handle.getnframes() / rate if rate else None
+    except (OSError, EOFError, wave.Error):
+        return None
+
+
+def response_request_id(headers: object) -> str | None:
+    if not hasattr(headers, "get"):
+        return None
+    for name in ("request-id", "x-request-id", "xi-request-id"):
+        value = headers.get(name)  # type: ignore[union-attr]
+        if value:
+            return str(value)
+    return None
+
+
+def response_trace_id(headers: object) -> str | None:
+    if not hasattr(headers, "get"):
+        return None
+    value = headers.get("x-trace-id")  # type: ignore[union-attr]
+    return str(value) if value else None
 
 
 def load_api_key() -> str:
@@ -74,7 +119,10 @@ def call_scribe(
     api_key: str,
     language: str | None = None,
     num_speakers: int | None = None,
+    max_attempts: int = SCRIBE_MAX_ATTEMPTS,
 ) -> dict:
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be at least 1")
     data: dict[str, str] = {
         "model_id": "scribe_v1",
         "diarize": "true",
@@ -86,19 +134,90 @@ def call_scribe(
     if num_speakers:
         data["num_speakers"] = str(num_speakers)
 
-    with open(audio_path, "rb") as f:
-        resp = requests.post(
-            SCRIBE_URL,
-            headers={"xi-api-key": api_key},
-            files={"file": (audio_path.name, f, "audio/wav")},
-            data=data,
-            timeout=1800,
-        )
+    requested_at = datetime.now(timezone.utc).isoformat()
+    wall_started = time.perf_counter()
+    request_s = 0.0
+    retry_wait_s = 0.0
+    retry_statuses: list[int] = []
+    resp = None
+    for attempt in range(1, max_attempts + 1):
+        started = time.perf_counter()
+        with open(audio_path, "rb") as f:
+            resp = requests.post(
+                SCRIBE_URL,
+                headers={"xi-api-key": api_key},
+                files={"file": (audio_path.name, f, "audio/wav")},
+                data=data,
+                timeout=1800,
+            )
+        request_s += time.perf_counter() - started
+        if resp.status_code == 200:
+            break
+        if resp.status_code not in SCRIBE_RETRY_STATUSES or attempt == max_attempts:
+            request_id = response_request_id(getattr(resp, "headers", {}))
+            suffix = f" request_id={request_id}" if request_id else ""
+            raise RuntimeError(
+                f"Scribe returned {resp.status_code} after {attempt} attempt(s){suffix}: "
+                f"{resp.text[:500]}"
+            )
+        retry_statuses.append(resp.status_code)
+        retry_after = getattr(resp, "headers", {}).get("Retry-After")
+        try:
+            provider_wait = max(0.0, float(retry_after))
+        except (TypeError, ValueError):
+            provider_wait = 0.0
+        fingerprint = hashlib.sha256(
+            f"{audio_path.name}:{attempt}".encode()
+        ).digest()
+        jitter = int.from_bytes(fingerprint[:2], "big") / 65535 * 0.75
+        delay = max(provider_wait, min(30.0, 2 ** (attempt - 1)) + jitter)
+        time.sleep(delay)
+        retry_wait_s += delay
 
-    if resp.status_code != 200:
-        raise RuntimeError(f"Scribe returned {resp.status_code}: {resp.text[:500]}")
+    assert resp is not None
 
-    return resp.json()
+    payload = resp.json()
+    if not isinstance(payload, dict):
+        raise RuntimeError("Scribe returned a non-object JSON response")
+
+    raw_language = payload.get("language_code")
+    normalize_transcript_language(payload)
+    normalize_zero_width_punctuation(payload)
+    validate_word_timestamps(payload, "elevenlabs-scribe-v1")
+    engine = payload.setdefault("_engine", {})
+    if not isinstance(engine, dict):
+        engine = {}
+        payload["_engine"] = engine
+    response_content = getattr(resp, "content", b"")
+    duration = wav_duration(audio_path)
+    engine.update({
+        "name": "elevenlabs-scribe-v1",
+        "provider": "elevenlabs",
+        "model": "scribe_v1",
+        "requested_language": canonical_language_code(language),
+        "provider_language_code": raw_language,
+        "request_id": response_request_id(getattr(resp, "headers", {})),
+        "trace_id": response_trace_id(getattr(resp, "headers", {})),
+        "requested_at": requested_at,
+        "request_s": round(request_s, 3),
+        "request_wall_s": round(time.perf_counter() - wall_started, 3),
+        "request_attempts": 1 + len(retry_statuses),
+        "retry_count": len(retry_statuses),
+        "retry_wait_s": round(retry_wait_s, 3),
+        "retry_statuses": retry_statuses,
+        "http_status": resp.status_code,
+        "submitted_audio_s": round(duration, 3) if duration is not None else None,
+        "submitted_audio_bytes": audio_path.stat().st_size,
+        "response_bytes": len(response_content),
+        "billing": {
+            "actual_cost": None,
+            "currency": None,
+            "status": "not_returned_by_provider",
+            "basis": "submitted_audio_duration",
+            "billable_audio_s": round(duration, 3) if duration is not None else None,
+        },
+    })
+    return payload
 
 
 def transcribe_one(
@@ -137,13 +256,20 @@ def transcribe_one(
     t0 = time.time()
     with tempfile.TemporaryDirectory() as tmp:
         audio = Path(tmp) / f"{video.stem}.wav"
+        extract_started = time.perf_counter()
         extract_audio(video, audio)
+        extract_s = time.perf_counter() - extract_started
         size_mb = audio.stat().st_size / (1024 * 1024)
         if verbose:
             print(f"  uploading {video.stem}.wav ({size_mb:.1f} MB)", flush=True)
         payload = call_scribe(audio, api_key, language, num_speakers)
 
-    attach_cache_metadata(payload, video, source_id, config)
+    engine = payload.setdefault("_engine", {})
+    if isinstance(engine, dict):
+        engine["extract_s"] = round(extract_s, 3)
+        engine["pipeline_wall_s"] = round(time.time() - t0, 3)
+
+    attach_cache_metadata(payload, video, source_id, config, base_dir=edit_dir)
     atomic_write_json(out_path, payload)
     dt = time.time() - t0
 

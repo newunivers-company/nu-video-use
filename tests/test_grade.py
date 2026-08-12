@@ -7,13 +7,8 @@ the skill produces, and nobody would notice until a client did.
 
 from __future__ import annotations
 
-import re
-
-import pytest
-
 import grade
-from conftest import make_clip
-
+import pytest
 
 # -------- Presets ------------------------------------------------------------
 
@@ -59,7 +54,7 @@ def test_auto_grade_stays_within_clamps(tmp_path, brightness):
     clip = tmp_path / f"c_{brightness}.mp4"
     grade.subprocess.run(
         ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-         "-f", "lavfi", "-i", f"color=c=gray:size=320x180:rate=10:duration=2",
+         "-f", "lavfi", "-i", "color=c=gray:size=320x180:rate=10:duration=2",
          "-vf", f"eq=brightness={float(brightness) - 0.5:.2f}",
          "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(clip)],
         check=True, capture_output=True,

@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "whisperx_models": {
+    "medium": {
+      "repo": "Systran/faster-whisper-medium",
+      "revision": "08e178d48790749d25932bbc082711ddcfdfbc4f"
+    }
+  },
+  "whisperx_aligners": {
+    "ko": {
+      "repo": "kresnik/wav2vec2-large-xlsr-korean",
+      "revision": "629c9a3501c10ba128bf3fa1eebb12af3be03f61"
+    },
+    "ja": {
+      "repo": "jonatasgrosman/wav2vec2-large-xlsr-53-japanese",
+      "revision": "cf031e020336460d15a417eba710bbc5bb43be9a"
+    },
+    "zh": {
+      "repo": "jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn",
+      "revision": "99ccb2737be22b8bb50dcfcc39ad4d567fb90cfd"
+    }
+  },
+  "whisperx_torchaudio_aligners": {
+    "en": {"bundle": "WAV2VEC2_ASR_BASE_960H", "version": "2.8.0"},
+    "fr": {"bundle": "VOXPOPULI_ASR_BASE_10K_FR", "version": "2.8.0"},
+    "de": {"bundle": "VOXPOPULI_ASR_BASE_10K_DE", "version": "2.8.0"},
+    "es": {"bundle": "VOXPOPULI_ASR_BASE_10K_ES", "version": "2.8.0"},
+    "it": {"bundle": "VOXPOPULI_ASR_BASE_10K_IT", "version": "2.8.0"}
+  },
+  "qwen_models": {
+    "Qwen/Qwen3-ASR-1.7B-hf": "bcd2b5b7f32b480ab5790554cfa8347f246a14f3",
+    "Qwen/Qwen3-ForcedAligner-0.6B-hf": "c07281df297b9905d24a508279258cccf987a064"
+  },
+  "postprocess_models": {
+    "speechbrain/spkrec-ecapa-voxceleb": "0f99f2d0ebe89ac095bcc5903c4dd8f72b367286",
+    "MIT/ast-finetuned-audioset-10-10-0.4593": "f826b80d28226b62986cc218e5cec390b1096902"
+  }
+}

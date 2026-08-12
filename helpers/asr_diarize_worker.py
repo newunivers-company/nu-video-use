@@ -109,12 +109,19 @@ def main() -> None:
     import torch
     from sklearn.cluster import AgglomerativeClustering
     from speechbrain.inference.speaker import EncoderClassifier
+    from speechbrain.utils.fetching import FetchConfig
 
     # 모델은 한 번만 로드한다. 파일마다 다시 만들면 후처리가 전사보다 6배 비싸진다.
+    source = "speechbrain/spkrec-ecapa-voxceleb"
+    contract = json.loads(
+        Path(__file__).resolve().with_name("asr_models.json").read_text(encoding="utf-8"))
+    revision = contract.get("postprocess_models", {}).get(source)
     encoder = EncoderClassifier.from_hparams(
-        source="speechbrain/spkrec-ecapa-voxceleb",
+        source=source,
         savedir=str(Path.home() / "asr-lab/results/_sb_ecapa"),
+        fetch_config=FetchConfig(revision=revision),
         run_opts={"device": "cuda" if torch.cuda.is_available() else "cpu"})
+    args.model_revision = revision
     log(f"[diarize] encoder loaded ({len(jobs)} job(s))")
 
     for job_i, job in enumerate(jobs, start=1):
@@ -179,7 +186,10 @@ def _label_one(job, encoder, torch, AgglomerativeClustering, args, job_i, n_jobs
                                            metric="cosine", linkage="average")
             labels = clus.fit_predict(X)
 
-        labels_by_phrase = {p: int(l) for p, l in zip(usable, labels)}
+        labels_by_phrase = {
+            phrase_index: int(label)
+            for phrase_index, label in zip(usable, labels, strict=True)
+        }
         # 임베딩하기엔 짧았던 구문은 시간상 가장 가까운 구문의 화자를 물려받는다.
         for i in range(len(phrases)):
             if i in labels_by_phrase:
@@ -201,6 +211,8 @@ def _label_one(job, encoder, torch, AgglomerativeClustering, args, job_i, n_jobs
         "n_speakers": n_spk,
         "n_phrases": len(phrases),
         "threshold": args.threshold,
+        "model": "speechbrain/spkrec-ecapa-voxceleb",
+        "model_revision": args.model_revision,
         "note": "phrase-level; no overlap handling",
     }
     Path(job["out"]).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")

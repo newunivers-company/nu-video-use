@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 
-import transcript_cache
 import transcribe
+import transcript_cache
 
 
 def _config(**extra):
@@ -52,6 +54,18 @@ def test_cache_detects_configuration_change(tmp_path):
         out, source, _config(num_speakers=2)).state == "config_changed"
 
 
+def test_cache_survives_mtime_change_when_sampled_content_matches(tmp_path):
+    source = tmp_path / "a.mp4"
+    source.write_bytes(b"same-content")
+    out = tmp_path / "a.json"
+    config = _config()
+    transcript_cache.atomic_write_json(
+        out, transcript_cache.attach_cache_metadata({"words": []}, source, "a", config))
+    stat = source.stat()
+    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    assert transcript_cache.cache_status(out, source, config).state == "valid"
+
+
 def test_legacy_cache_is_reused_without_spending_credits(tmp_path):
     source = tmp_path / "a.mp4"
     source.write_bytes(b"video")
@@ -85,6 +99,56 @@ def test_source_manifest_round_trips_path_to_id(tmp_path):
     edit = tmp_path / "edit"
     transcript_cache.write_sources_manifest(edit, {video: "take_mp4"})
     assert transcript_cache.source_id_from_manifest(video, edit) == "take_mp4"
+    payload = json.loads((edit / "sources.json").read_text(encoding="utf-8"))
+    assert not Path(payload["sources"]["take_mp4"]["path"]).is_absolute()
+
+
+def test_source_manifest_merges_separate_batches(tmp_path):
+    a = tmp_path / "local" / "a.mp4"
+    b = tmp_path / "edit" / "downloads" / "b.mp4"
+    a.parent.mkdir()
+    b.parent.mkdir(parents=True)
+    a.write_bytes(b"a")
+    b.write_bytes(b"b")
+    edit = tmp_path / "edit"
+
+    transcript_cache.write_sources_manifest(edit, {a: "a"})
+    transcript_cache.write_sources_manifest(edit, {b: "b"})
+
+    sources = transcript_cache.read_sources_manifest(edit)
+    assert set(sources) == {"a", "b"}
+    assert transcript_cache.source_id_from_manifest(a, edit) == "a"
+    assert transcript_cache.source_id_from_manifest(b, edit) == "b"
+
+
+def test_new_batch_cannot_steal_an_existing_source_id(tmp_path):
+    first = tmp_path / "one" / "take.mp4"
+    second = tmp_path / "two" / "take.mp4"
+    first.parent.mkdir()
+    second.parent.mkdir()
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    edit = tmp_path / "edit"
+    transcript_cache.write_sources_manifest(edit, {first: "take"})
+
+    ids = transcript_cache.assign_source_ids([second], edit)
+    assert ids[second] != "take"
+    transcript_cache.write_sources_manifest(edit, ids)
+    assert set(transcript_cache.read_sources_manifest(edit)) == {"take", ids[second]}
+
+
+def test_relative_manifest_survives_project_move(tmp_path):
+    original = tmp_path / "original"
+    video = original / "sources" / "take.mp4"
+    edit = original / "edit"
+    video.parent.mkdir(parents=True)
+    video.write_bytes(b"video")
+    transcript_cache.write_sources_manifest(edit, {video: "take"})
+
+    moved = tmp_path / "moved"
+    original.rename(moved)
+    assert transcript_cache.source_id_from_manifest(
+        moved / "sources" / "take.mp4", moved / "edit") == "take"
 
 
 def test_existing_source_id_stays_stable_when_duplicate_stem_is_added(tmp_path):
@@ -153,4 +217,7 @@ def test_transcribe_one_refreshes_when_source_changes(monkeypatch, tmp_path):
         lambda *a, **k: {"text": "new", "words": []},
     )
     transcribe.transcribe_one(source, edit, "secret", language="ko", verbose=False)
-    assert json.loads(out.read_text(encoding="utf-8"))["text"] == "new"
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["text"] == "new"
+    assert payload["_engine"]["extract_s"] >= 0
+    assert payload["_engine"]["pipeline_wall_s"] >= 0

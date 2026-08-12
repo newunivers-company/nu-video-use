@@ -23,6 +23,21 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+try:
+    from transcript_cache import (
+        fingerprints_match,
+        read_sources_manifest,
+        resolve_portable_path,
+        source_fingerprint,
+    )
+except ImportError:
+    from helpers.transcript_cache import (
+        fingerprints_match,
+        read_sources_manifest,
+        resolve_portable_path,
+        source_fingerprint,
+    )
+
 
 MIN_CUT_PADDING_S = 0.03
 MAX_CUT_PADDING_S = 0.20
@@ -126,6 +141,39 @@ def _probe_duration(path: Path) -> float | None:
         return duration if math.isfinite(duration) and duration >= 0 else None
     except (OSError, subprocess.CalledProcessError, ValueError):
         return None
+
+
+def _probe_dimensions(path: Path) -> tuple[int, int] | None:
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=width,height", "-of", "csv=p=0", str(path),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        width, height = (int(value) for value in proc.stdout.strip().split(","))
+        return (width, height) if width > 0 and height > 0 else None
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return None
+
+
+def _has_audio_stream(path: Path) -> bool:
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "a:0",
+                "-show_entries", "stream=index", "-of", "csv=p=0", str(path),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return bool(proc.stdout.strip())
+    except (OSError, subprocess.CalledProcessError):
+        return False
 
 
 def _word_entries(payload: dict, report: ValidationReport, source_id: str) -> list[dict]:
@@ -261,8 +309,18 @@ def validate_edl(
         report.add("error", "ranges", "ranges must be a non-empty array")
         return report
 
+    allow_untranscribed = edl.get("allow_untranscribed", False)
+    if not isinstance(allow_untranscribed, bool):
+        report.add(
+            "error", "allow_untranscribed_type",
+            "allow_untranscribed must be true or false",
+        )
+        allow_untranscribed = False
+
     resolved_sources: dict[str, Path] = {}
     source_durations: dict[str, float | None] = {}
+    source_dimensions: dict[str, tuple[int, int] | None] = {}
+    inventory_sources = read_sources_manifest(edit_dir)
     for source_id, value in sources.items():
         if not isinstance(source_id, str) or not source_id:
             report.add("error", "source_id", "source IDs must be non-empty strings")
@@ -272,20 +330,61 @@ def validate_edl(
             continue
         path = resolve_edl_path(value, edit_dir)
         resolved_sources[source_id] = path
+        if inventory_sources:
+            inventory_entry = inventory_sources.get(source_id)
+            if inventory_entry is None:
+                report.add(
+                    "error", "source_inventory",
+                    f"{source_id}: source ID is not present in {edit_dir / 'sources.json'}",
+                )
+            else:
+                inventory_path = resolve_portable_path(inventory_entry["path"], edit_dir)
+                if inventory_path != path.resolve():
+                    report.add(
+                        "error", "source_inventory",
+                        f"{source_id}: EDL path {path} does not match inventory path {inventory_path}",
+                    )
         if check_files and not path.is_file():
             report.add("error", "source_missing", f"{source_id}: source does not exist: {path}")
             source_durations[source_id] = None
+            source_dimensions[source_id] = None
         elif check_files:
             duration = _probe_duration(path)
             source_durations[source_id] = duration
+            source_dimensions[source_id] = _probe_dimensions(path)
             if duration is None:
                 report.add("error", "source_unreadable", f"{source_id}: ffprobe could not read {path}")
+            inventory_entry = inventory_sources.get(source_id)
+            if inventory_entry is not None and inventory_entry.get("fingerprint"):
+                try:
+                    current_fingerprint = source_fingerprint(path)
+                except OSError:
+                    current_fingerprint = None
+                if current_fingerprint is not None and not fingerprints_match(
+                    current_fingerprint, inventory_entry["fingerprint"]
+                ):
+                    report.add(
+                        "error", "source_fingerprint",
+                        f"{source_id}: source changed after inventory; rerun inventory and transcription",
+                    )
 
     transcript_words: dict[str, list[dict]] = {}
     if check_transcripts:
-        for source_id in sources:
+        used_source_ids = {
+            item.get("source")
+            for item in ranges
+            if isinstance(item, dict) and isinstance(item.get("source"), str)
+            and item.get("source") in sources
+        }
+        for source_id in sorted(used_source_ids):
             transcript_path = edit_dir / "transcripts" / f"{source_id}.json"
             if not transcript_path.exists():
+                report.add(
+                    "warning" if allow_untranscribed else "error",
+                    "transcript_missing",
+                    f"{source_id}: required transcript does not exist: {transcript_path}"
+                    + (" (explicitly allowed by EDL)" if allow_untranscribed else ""),
+                )
                 continue
             try:
                 payload = json.loads(transcript_path.read_text(encoding="utf-8"))
@@ -331,7 +430,97 @@ def validate_edl(
                 index,
                 accepted,
             )
-        total += end - start
+        speed = _number(item.get("speed", 1.0))
+        if speed is None or not 0.25 <= speed <= 4.0:
+            report.add(
+                "error", "range_speed",
+                f"range {index} speed must be between 0.25 and 4.0", index,
+            )
+            speed = 1.0
+        crop = item.get("crop")
+        if crop is not None:
+            if not isinstance(crop, dict):
+                report.add("error", "range_crop", f"range {index} crop must be an object", index)
+            else:
+                values = {key: _number(crop.get(key)) for key in ("x", "y", "width", "height")}
+                if (
+                    any(value is None or not value.is_integer() for value in values.values())
+                    or values["x"] < 0 or values["y"] < 0
+                    or values["width"] < 2 or values["height"] < 2
+                ):
+                    report.add(
+                        "error", "range_crop",
+                        f"range {index} crop needs integer x/y >= 0 and width/height >= 2", index,
+                    )
+                else:
+                    dimensions = source_dimensions.get(source_id)
+                    if dimensions and (
+                        values["x"] + values["width"] > dimensions[0]
+                        or values["y"] + values["height"] > dimensions[1]
+                    ):
+                        report.add(
+                            "error", "range_crop",
+                            f"range {index} crop exceeds {dimensions[0]}x{dimensions[1]} source bounds",
+                            index,
+                        )
+        gain = _number(item.get("audio_gain_db", 0.0))
+        if gain is None or not -60 <= gain <= 24:
+            report.add(
+                "error", "range_audio", f"range {index} audio_gain_db must be -60..24", index)
+        if "mute" in item and not isinstance(item["mute"], bool):
+            report.add("error", "range_audio", f"range {index} mute must be boolean", index)
+        transition_overlap = 0.0
+        transition = item.get("transition")
+        if transition is not None:
+            if transition == {"type": "cut"}:
+                pass
+            elif isinstance(transition, dict) and transition.get("type") == "crossfade":
+                transition_duration = _number(transition.get("duration"))
+                if set(transition) != {"type", "duration"} or transition_duration is None:
+                    report.add(
+                        "error", "transition",
+                        f"range {index} crossfade needs only type and a finite duration", index,
+                    )
+                elif not 0.05 <= transition_duration <= 2.0:
+                    report.add(
+                        "error", "transition",
+                        f"range {index} crossfade duration must be 0.05..2.0 seconds", index,
+                    )
+                elif index == len(ranges) - 1:
+                    report.add(
+                        "error", "transition",
+                        f"range {index} cannot crossfade because it is the final range", index,
+                    )
+                else:
+                    next_item = ranges[index + 1]
+                    next_duration = None
+                    if isinstance(next_item, dict):
+                        next_start = _number(next_item.get("start"))
+                        next_end = _number(next_item.get("end"))
+                        next_speed = _number(next_item.get("speed", 1.0))
+                        if (
+                            next_start is not None and next_end is not None
+                            and next_end > next_start and next_speed is not None
+                            and 0.25 <= next_speed <= 4.0
+                        ):
+                            next_duration = (next_end - next_start) / next_speed
+                    current_duration = (end - start) / speed
+                    if next_duration is not None and transition_duration >= min(
+                        current_duration, next_duration
+                    ):
+                        report.add(
+                            "error", "transition",
+                            f"range {index} crossfade must be shorter than both adjacent ranges",
+                            index,
+                        )
+                    else:
+                        transition_overlap = transition_duration
+            else:
+                report.add(
+                    "error", "transition",
+                    f"range {index} transition must be cut or crossfade", index,
+                )
+        total += (end - start) / speed - transition_overlap
         if source_id in transcript_words:
             _check_cut_boundaries(
                 transcript_words[source_id], start, end, duration, source_id,
@@ -402,6 +591,56 @@ def validate_edl(
                     f"overlay {index} ends at {start + duration:.3f}s beyond timeline {total:.3f}s",
                     accepted=accepted,
                 )
+
+    audio_tracks = edl.get("audio_tracks") or []
+    if not isinstance(audio_tracks, list):
+        report.add("error", "audio_tracks", "audio_tracks must be an array")
+    else:
+        for index, track in enumerate(audio_tracks):
+            if not isinstance(track, dict):
+                report.add("error", "audio_track_type", f"audio track {index} must be an object")
+                continue
+            value = track.get("file")
+            if not isinstance(value, str) or not value:
+                report.add("error", "audio_track_path", f"audio track {index} has no file")
+                continue
+            path = resolve_edl_path(value, edit_dir)
+            if check_files and not path.is_file():
+                report.add("error", "audio_track_missing", f"audio track {index} does not exist: {path}")
+            elif check_files:
+                if not _has_audio_stream(path):
+                    report.add(
+                        "error", "audio_track_stream",
+                        f"audio track {index} has no readable audio stream: {path}",
+                    )
+            start = _number(track.get("start_in_output"))
+            source_start = _number(track.get("source_start", 0.0))
+            track_duration = _number(track.get("duration"))
+            gain = _number(track.get("gain_db", 0.0))
+            if start is None or start < 0 or source_start is None or source_start < 0:
+                report.add("error", "audio_track_time", f"audio track {index} has invalid start")
+            if track_duration is None or track_duration <= 0:
+                report.add("error", "audio_track_time", f"audio track {index} duration must be > 0")
+            elif start is not None and start + track_duration > total + 0.02:
+                report.add(
+                    "error", "audio_track_time",
+                    f"audio track {index} ends beyond timeline {total:.3f}s",
+                )
+            if check_files and path.is_file() and source_start is not None and track_duration is not None:
+                media_duration = _probe_duration(path)
+                if media_duration is None:
+                    report.add(
+                        "error", "audio_track_unreadable",
+                        f"audio track {index} duration could not be read: {path}",
+                    )
+                elif source_start + track_duration > media_duration + SOURCE_END_TOLERANCE_S:
+                    report.add(
+                        "error", "audio_track_overrun",
+                        f"audio track {index} requests {source_start + track_duration:.3f}s "
+                        f"from a {media_duration:.3f}s file",
+                    )
+            if gain is None or not -60 <= gain <= 24:
+                report.add("error", "audio_track_gain", f"audio track {index} gain_db must be -60..24")
 
     subtitles = edl.get("subtitles")
     if subtitles is not None and check_subtitles:

@@ -10,9 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
 import render
-
 
 # -------- Rule 1: subtitles are applied LAST --------------------------------
 
@@ -135,6 +133,29 @@ def test_rule2_concat_path_escapes_apostrophes(tmp_path):
     assert quoted.endswith("editor'\\''s cut/seg.mkv")
 
 
+def test_crossfade_uses_video_and_audio_transition_filters(recorder, tmp_path):
+    ranges = [
+        {
+            "source": "A", "start": 0.0, "end": 2.0,
+            "transition": {"type": "crossfade", "duration": 0.25},
+        },
+        {"source": "B", "start": 0.0, "end": 1.5},
+    ]
+    render.assemble_segments(
+        [tmp_path / "a.mkv", tmp_path / "b.mkv"],
+        ranges,
+        tmp_path / "base.mp4",
+        tmp_path,
+        fps=24,
+    )
+
+    cmd = recorder.find("xfade=")
+    fc = _filter_complex(cmd)
+    assert "xfade=transition=fade:duration=0.250000:offset=1.750000" in fc
+    assert "acrossfade=d=0.250000:c1=tri:c2=tri" in fc
+    assert recorder.arg_after(cmd, "-c:v") == "libx264"
+
+
 # -------- Rule 3: 30ms audio fades at every segment boundary ----------------
 
 
@@ -156,6 +177,26 @@ def test_rule3_thirty_ms_fades_on_both_edges(recorder, tmp_path):
     )
 
 
+def test_segment_intermediate_uses_exact_mov_timescale_without_shortest(
+    recorder, tmp_path
+):
+    """A millisecond Matroska clock made stream-copy joins advertise 120fps."""
+    render.extract_segment(
+        source=tmp_path / "src.mp4",
+        seg_start=0.25,
+        duration=1.2,
+        grade_filter="",
+        out_path=tmp_path / "seg_00.mov",
+        fps=24,
+    )
+
+    cmd = recorder.find("-video_track_timescale")
+    assert recorder.arg_after(cmd, "-video_track_timescale") == "12288"
+    assert "-shortest" not in cmd
+    assert "tpad=stop_mode=clone" in recorder.arg_after(cmd, "-vf")
+    assert "apad=pad_dur=" in recorder.arg_after(cmd, "-af")
+
+
 def test_rule3_fade_out_never_goes_negative(recorder, tmp_path):
     """A segment shorter than the fade must not emit a negative start time."""
     render.extract_segment(
@@ -168,6 +209,66 @@ def test_rule3_fade_out_never_goes_negative(recorder, tmp_path):
 
     af = recorder.arg_after(recorder.find("afade"), "-af")
     assert "st=-" not in af, f"negative fade-out start: {af}"
+
+
+def test_speed_changes_video_audio_and_fade_timeline(recorder, tmp_path, landscape_clip):
+    render.extract_segment(
+        source=landscape_clip,
+        seg_start=0.0,
+        duration=2.0,
+        grade_filter="",
+        out_path=tmp_path / "slow.mkv",
+        speed=0.5,
+    )
+
+    cmd = recorder.find("setpts=PTS/0.5")
+    assert "setpts=PTS/0.5" in recorder.arg_after(cmd, "-vf")
+    af = recorder.arg_after(cmd, "-af")
+    assert "atempo=0.5" in af
+    assert "apad" not in af, "FFmpeg 8 does not terminate when finite apad follows atempo"
+    assert "afade=t=out:st=3.970:d=0.03" in af
+    assert cmd.index("-t") < cmd.index("-i"), "source trim must happen before speed filters"
+
+
+def test_crop_and_range_audio_controls_are_baked_per_segment(
+    recorder, tmp_path, landscape_clip
+):
+    render.extract_segment(
+        source=landscape_clip,
+        seg_start=0.0,
+        duration=1.0,
+        grade_filter="",
+        out_path=tmp_path / "crop.mkv",
+        crop={"x": 10, "y": 12, "width": 200, "height": 100},
+        audio_gain_db=-6.0,
+    )
+
+    cmd = recorder.find("crop=200:100:10:12")
+    assert recorder.arg_after(cmd, "-vf").startswith("crop=200:100:10:12,")
+    assert "volume=-6.000dB" in recorder.arg_after(cmd, "-af")
+
+
+def test_external_audio_is_trimmed_shifted_and_mixed(recorder, tmp_path):
+    render.build_final_composite(
+        base_path=tmp_path / "base.mp4",
+        overlays=[],
+        subtitles_path=None,
+        out_path=tmp_path / "final.mp4",
+        edit_dir=tmp_path,
+        audio_tracks=[{
+            "file": "music.wav",
+            "start_in_output": 1.25,
+            "source_start": 0.5,
+            "duration": 2.0,
+            "gain_db": -12.0,
+        }],
+    )
+
+    fc = _filter_complex(recorder.find("atrim="))
+    assert "atrim=start=0.500000:duration=2.000000" in fc
+    assert "asetpts=PTS-STARTPTS+1.250000/TB" in fc
+    assert "volume=-12.000dB" in fc
+    assert "[outa]" in fc
 
 
 # -------- Rule 4: overlays are PTS-shifted to their window start ------------

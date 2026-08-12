@@ -13,14 +13,10 @@ launch-video style is what ships today and is not up for renegotiation.
 
 from __future__ import annotations
 
-import json
-
 import pytest
-
 import render
 from conftest import make_transcript
 from test_srt import parse_srt
-
 
 KOREAN = [
     ("안녕하세요", 0.0, 0.5),

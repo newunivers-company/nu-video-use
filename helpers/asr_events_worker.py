@@ -34,6 +34,12 @@ def log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
+def model_revision(model: str) -> str | None:
+    contract = json.loads(
+        Path(__file__).resolve().with_name("asr_models.json").read_text(encoding="utf-8"))
+    return contract.get("postprocess_models", {}).get(model)
+
+
 # 편집에서 비트로 쓸 만한 것만. Music/Speech/Silence 는 비트가 아니라 배경이라 뺀다.
 BEAT_EVENTS = {
     "Laughter": "laughs",
@@ -133,8 +139,10 @@ def main() -> None:
 
     # 모델은 한 번만 로드한다. 파일마다 다시 만들면 후처리가 전사보다 12배 비싸진다.
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    fe = AutoFeatureExtractor.from_pretrained(args.model)
-    model = AutoModelForAudioClassification.from_pretrained(args.model).to(device).eval()
+    revision = model_revision(args.model)
+    fe = AutoFeatureExtractor.from_pretrained(args.model, revision=revision)
+    model = AutoModelForAudioClassification.from_pretrained(
+        args.model, revision=revision).to(device).eval()
     id2label = model.config.id2label
     log(f"[events] classifier loaded on {device} ({len(jobs)} job(s))")
 
@@ -151,7 +159,7 @@ def _tag_one(job, fe, model, id2label, torch, device, args, job_i, n_jobs) -> No
     win_n, hop_n = int(args.window * sr), int(args.hop * sr)
     starts = list(range(0, max(1, len(pcm) - win_n + 1), hop_n)) or [0]
 
-    music_idx = next((i for i, l in id2label.items() if l == "Music"), None)
+    music_idx = next((i for i, label in id2label.items() if label == "Music"), None)
 
     spans: list[tuple[float, float, str, float]] = []
     music_probs: list[float] = []
@@ -195,6 +203,7 @@ def _tag_one(job, fe, model, id2label, torch, device, args, job_i, n_jobs) -> No
                    if music_probs else 0.0)
     payload["_events"] = {
         "model": args.model,
+        "model_revision": model_revision(args.model),
         "window_s": args.window,
         "hop_s": args.hop,
         "threshold": args.threshold,

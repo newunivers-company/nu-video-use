@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://newunivers.example/schemas/video-use-edl-v1.json",
+  "title": "video-use EDL",
+  "type": "object",
+  "required": ["version", "sources", "ranges"],
+  "properties": {
+    "version": {"const": 1},
+    "sources": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {"type": "string", "minLength": 1}
+    },
+    "ranges": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["source", "start", "end"],
+        "properties": {
+          "source": {"type": "string", "minLength": 1},
+          "start": {"type": "number", "minimum": 0},
+          "end": {"type": "number", "exclusiveMinimum": 0},
+          "speed": {"type": "number", "minimum": 0.25, "maximum": 4.0},
+          "crop": {
+            "type": "object",
+            "required": ["x", "y", "width", "height"],
+            "properties": {
+              "x": {"type": "integer", "minimum": 0},
+              "y": {"type": "integer", "minimum": 0},
+              "width": {"type": "integer", "minimum": 2},
+              "height": {"type": "integer", "minimum": 2}
+            },
+            "additionalProperties": false
+          },
+          "audio_gain_db": {"type": "number", "minimum": -60, "maximum": 24},
+          "mute": {"type": "boolean"},
+          "transition": {
+            "oneOf": [
+              {
+                "type": "object",
+                "required": ["type"],
+                "properties": {"type": {"const": "cut"}},
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "required": ["type", "duration"],
+                "properties": {
+                  "type": {"const": "crossfade"},
+                  "duration": {"type": "number", "minimum": 0.05, "maximum": 2.0}
+                },
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "audio_tracks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["file", "start_in_output", "duration"],
+        "properties": {
+          "file": {"type": "string", "minLength": 1},
+          "start_in_output": {"type": "number", "minimum": 0},
+          "source_start": {"type": "number", "minimum": 0},
+          "duration": {"type": "number", "exclusiveMinimum": 0},
+          "gain_db": {"type": "number", "minimum": -60, "maximum": 24}
+        },
+        "additionalProperties": false
+      }
+    },
+    "overlays": {"type": "array"},
+    "output": {"type": "object"},
+    "allow_untranscribed": {"type": "boolean"},
+    "accept": {"type": "array", "items": {"type": "string"}}
+  },
+  "additionalProperties": true
+}

@@ -7,9 +7,9 @@ signal that anything went wrong until you watch the render.
 
 from __future__ import annotations
 
-import pytest
-
 import pack_transcripts as pt
+import pytest
+import transcript_cache
 from conftest import make_transcript
 
 
@@ -138,6 +138,47 @@ def test_packed_output_is_utf8_and_round_trips_korean(tmp_path):
     reread = out.read_text(encoding="utf-8")
     assert "안녕하세요 반갑습니다" in reread
     assert "≥" in reread, "the header's ≥ glyph must survive the write"
+
+
+def test_manifest_audit_excludes_orphans_and_reports_missing_transcripts(tmp_path):
+    edit = tmp_path / "edit"
+    source_a = tmp_path / "a.mp4"
+    source_b = tmp_path / "b.mp4"
+    source_a.write_bytes(b"a")
+    source_b.write_bytes(b"b")
+    transcript_cache.write_sources_manifest(edit, {source_a: "a", source_b: "b"})
+    make_transcript([("정상", 0.0, 0.4)], edit / "transcripts" / "a.json")
+    make_transcript([("고아", 0.0, 0.4)], edit / "transcripts" / "orphan.json")
+
+    selected, issues = pt.audit_transcripts(edit)
+    assert [path.stem for path in selected] == ["a"]
+    assert any(i["code"] == "transcript_missing" and i["source_id"] == "b"
+               and i["severity"] == "error" for i in issues)
+    assert any(i["code"] == "orphan_transcript" for i in issues)
+
+
+def test_manifest_audit_rejects_stale_transcript_fingerprint(tmp_path):
+    edit = tmp_path / "edit"
+    source = tmp_path / "take.mp4"
+    source.write_bytes(b"before")
+    transcript_cache.write_sources_manifest(edit, {source: "take"})
+    config = transcript_cache.transcription_config("scribe", model="scribe_v1")
+    payload = transcript_cache.attach_cache_metadata(
+        make_transcript([("대사", 0.0, 0.4)]), source, "take", config, base_dir=edit)
+    transcript_cache.atomic_write_json(edit / "transcripts" / "take.json", payload)
+    source.write_bytes(b"after-and-different")
+
+    selected, issues = pt.audit_transcripts(edit)
+    assert selected == []
+    assert any(i["code"] in {"inventory_stale", "transcript_stale"} for i in issues)
+
+
+def test_packed_header_calls_duration_a_speech_span(tmp_path):
+    transcript = tmp_path / "take.json"
+    make_transcript([("안녕", 2.0, 2.5), ("하세요", 3.0, 3.5)], transcript)
+    markdown = pt.render_markdown([pt.pack_one_file(transcript, 0.5)], 0.5)
+    assert "speech span:" in markdown
+    assert "duration:" not in markdown
 
 
 # -------- Duration formatting ------------------------------------------------

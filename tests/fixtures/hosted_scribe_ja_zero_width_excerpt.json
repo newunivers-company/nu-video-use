@@ -1,0 +1,18 @@
+{
+  "fixture_origin": "Sanitized excerpt of the 2026-08-12 paid ElevenLabs Scribe v1 Japanese regression response",
+  "language_code": "jpn",
+  "text": "インターネットで「敵対的環境コース」について検索すると、おそらく現地企業の住所が出てくるでしょう。",
+  "words": [
+    {"text": "で", "start": 2.659, "end": 2.98, "type": "word", "speaker_id": "speaker_0", "logprob": -8.344646857949556e-7},
+    {"text": "「", "start": 2.98, "end": 2.98, "type": "word", "speaker_id": "speaker_0", "logprob": -0.002400732832029462},
+    {"text": "敵", "start": 3.159, "end": 3.359, "type": "word", "speaker_id": "speaker_0", "logprob": -0.024446813389658928},
+    {"text": "ス", "start": 4.259, "end": 4.319, "type": "word", "speaker_id": "speaker_0", "logprob": -0.23178738355636597},
+    {"text": "」", "start": 4.319, "end": 4.319, "type": "word", "speaker_id": "speaker_0", "logprob": -0.0002646096108946949},
+    {"text": "と", "start": 5.579, "end": 5.96, "type": "word", "speaker_id": "speaker_0", "logprob": -8.702239938429557e-6},
+    {"text": "、", "start": 5.96, "end": 5.96, "type": "word", "speaker_id": "speaker_0", "logprob": -5.960462772236497e-7},
+    {"text": "お", "start": 6.019, "end": 6.099, "type": "word", "speaker_id": "speaker_0", "logprob": -0.00016616393986623734},
+    {"text": "で", "start": 8.019, "end": 8.139, "type": "word", "speaker_id": "speaker_0", "logprob": -2.3841830625315197e-6},
+    {"text": "う", "start": 8.239, "end": 8.399, "type": "word", "speaker_id": "speaker_0", "logprob": -2.3841830625315197e-6},
+    {"text": "。", "start": 8.399, "end": 8.399, "type": "word", "speaker_id": "speaker_0", "logprob": -0.000017165990357170813}
+  ]
+}

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Video Use"
+  short_description: "Edit any video by conversation"
+  default_prompt: "Use $video-use to Edit any video by conversation."

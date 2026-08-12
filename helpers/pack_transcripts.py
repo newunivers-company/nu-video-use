@@ -20,6 +20,25 @@ import json
 import sys
 from pathlib import Path
 
+try:
+    from transcript_cache import (
+        atomic_write_json,
+        atomic_write_text,
+        fingerprints_match,
+        read_sources_manifest,
+        resolve_portable_path,
+        source_fingerprint,
+    )
+except ImportError:
+    from helpers.transcript_cache import (
+        atomic_write_json,
+        atomic_write_text,
+        fingerprints_match,
+        read_sources_manifest,
+        resolve_portable_path,
+        source_fingerprint,
+    )
+
 
 # Scripts that do not separate words with spaces. Their ASR "words" are single
 # characters, so joining them with " " turns 老公我来看你了 into 老 公 我 来 看 你 了 —
@@ -150,7 +169,7 @@ def group_into_phrases(
 
 def pack_one_file(json_path: Path, silence_threshold: float) -> tuple[str, float, list[dict]]:
     """Return (header_name, duration, phrases) for one transcript file."""
-    data = json.loads(json_path.read_text())
+    data = json.loads(json_path.read_text(encoding="utf-8"))
     words = data.get("words", [])
     phrases = group_into_phrases(words, silence_threshold)
     if phrases:
@@ -168,7 +187,9 @@ def render_markdown(entries: list[tuple[str, float, list[dict]]], silence_thresh
     lines.append("Use `[start-end]` ranges to address cuts in the EDL.")
     lines.append("")
     for name, duration, phrases in entries:
-        lines.append(f"## {name}  (duration: {format_duration(duration)}, {len(phrases)} phrases)")
+        lines.append(
+            f"## {name}  (speech span: {format_duration(duration)}, {len(phrases)} phrases)"
+        )
         if not phrases:
             lines.append("  _no speech detected_")
             lines.append("")
@@ -188,6 +209,93 @@ def render_markdown(entries: list[tuple[str, float, list[dict]]], silence_thresh
     return "\n".join(lines)
 
 
+def audit_transcripts(
+    edit_dir: Path,
+    *,
+    allow_partial: bool = False,
+) -> tuple[list[Path], list[dict]]:
+    """Select only transcripts belonging to the canonical source inventory."""
+    transcripts_dir = edit_dir / "transcripts"
+    all_json = {path.stem: path for path in sorted(transcripts_dir.glob("*.json"))}
+    manifest = read_sources_manifest(edit_dir)
+    if not manifest:
+        return list(all_json.values()), []
+
+    selected: list[Path] = []
+    issues: list[dict] = []
+    for source_id, entry in sorted(manifest.items()):
+        source = resolve_portable_path(entry["path"], edit_dir)
+        transcript = all_json.get(source_id)
+        if not source.is_file():
+            issues.append({
+                "severity": "error", "code": "source_missing", "source_id": source_id,
+                "message": f"source does not exist: {source}",
+            })
+            continue
+        try:
+            current_fingerprint = source_fingerprint(source)
+        except OSError as exc:
+            issues.append({
+                "severity": "error", "code": "source_unreadable", "source_id": source_id,
+                "message": str(exc),
+            })
+            continue
+        if not fingerprints_match(entry.get("fingerprint"), current_fingerprint):
+            issues.append({
+                "severity": "error", "code": "inventory_stale", "source_id": source_id,
+                "message": "source fingerprint differs from sources.json; rerun inventory/transcribe",
+            })
+            continue
+        if transcript is None:
+            issues.append({
+                "severity": "warning" if allow_partial else "error",
+                "code": "transcript_missing", "source_id": source_id,
+                "message": f"transcript does not exist: {transcripts_dir / (source_id + '.json')}",
+            })
+            continue
+        try:
+            payload = json.loads(transcript.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            issues.append({
+                "severity": "error", "code": "transcript_invalid", "source_id": source_id,
+                "message": str(exc),
+            })
+            continue
+        if not isinstance(payload, dict):
+            issues.append({
+                "severity": "error", "code": "transcript_invalid", "source_id": source_id,
+                "message": "transcript root must be an object",
+            })
+            continue
+        metadata = payload.get("_video_use")
+        if isinstance(metadata, dict):
+            if metadata.get("source_id") not in (None, source_id):
+                issues.append({
+                    "severity": "error", "code": "transcript_source_id", "source_id": source_id,
+                    "message": f"transcript metadata belongs to {metadata.get('source_id')!r}",
+                })
+                continue
+            if not fingerprints_match(metadata.get("source_fingerprint"), current_fingerprint):
+                issues.append({
+                    "severity": "error", "code": "transcript_stale", "source_id": source_id,
+                    "message": "transcript fingerprint does not match the current source",
+                })
+                continue
+        else:
+            issues.append({
+                "severity": "warning", "code": "legacy_transcript", "source_id": source_id,
+                "message": "legacy transcript has no source metadata",
+            })
+        selected.append(transcript)
+
+    for source_id in sorted(set(all_json) - set(manifest)):
+        issues.append({
+            "severity": "warning", "code": "orphan_transcript", "source_id": source_id,
+            "message": "excluded because it is not present in sources.json",
+        })
+    return selected, issues
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Pack Scribe transcripts into takes_packed.md")
     ap.add_argument("--edit-dir", type=Path, required=True, help="Edit directory containing transcripts/")
@@ -197,6 +305,12 @@ def main() -> None:
         default=0.5,
         help="Break phrases on silences >= this (seconds). Default 0.5.",
     )
+    ap.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="Pack available manifest transcripts while warning about sources not yet transcribed",
+    )
+    ap.add_argument("--report-json", type=Path, default=None)
     ap.add_argument(
         "-o", "--output",
         type=Path,
@@ -210,21 +324,36 @@ def main() -> None:
     if not transcripts_dir.is_dir():
         sys.exit(f"no transcripts directory at {transcripts_dir}")
 
-    json_files = sorted(transcripts_dir.glob("*.json"))
+    json_files, issues = audit_transcripts(edit_dir, allow_partial=args.allow_partial)
+    for issue in issues:
+        print(f"[{issue['severity'].upper()}] {issue['code']} {issue['source_id']}: "
+              f"{issue['message']}")
+    errors = [issue for issue in issues if issue["severity"] == "error"]
+    if args.report_json:
+        atomic_write_json(args.report_json.resolve(), {
+            "passed": not errors,
+            "selected": [path.stem for path in json_files],
+            "issues": issues,
+        })
+    if errors:
+        sys.exit(f"transcript inventory audit failed with {len(errors)} error(s)")
     if not json_files:
         sys.exit(f"no .json files in {transcripts_dir}")
 
-    entries = [pack_one_file(p, args.silence_threshold) for p in json_files]
+    try:
+        entries = [pack_one_file(p, args.silence_threshold) for p in json_files]
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"cannot pack transcript: {exc}") from exc
     markdown = render_markdown(entries, args.silence_threshold)
 
     out_path = args.output or (edit_dir / "takes_packed.md")
-    out_path.write_text(markdown, encoding="utf-8")
+    atomic_write_text(out_path, markdown)
 
     total_phrases = sum(len(e[2]) for e in entries)
     total_duration = sum(e[1] for e in entries)
     kb = out_path.stat().st_size / 1024
     print(f"packed {len(entries)} transcripts → {out_path}")
-    print(f"  {total_phrases} phrases, {format_duration(total_duration)} total runtime")
+    print(f"  {total_phrases} phrases, {format_duration(total_duration)} total speech span")
     print(f"  {kb:.1f} KB")
 
 

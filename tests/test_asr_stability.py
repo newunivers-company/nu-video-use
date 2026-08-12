@@ -1,0 +1,58 @@
+import json
+
+import asr_stability
+
+
+def write_run(root, label, text, cer, request_s):
+    transcripts = root / label / "transcripts"
+    transcripts.mkdir(parents=True)
+    (transcripts / "clip.json").write_text(json.dumps({
+        "text": text,
+        "words": [{"text": text, "type": "word", "start": 0.0, "end": 1.0}],
+        "_engine": {"timestamp_repairs": 1},
+        "_video_use": {"route": {
+            "route_wall_s": 2.0,
+            "text_provider_metadata": {
+                "submitted_audio_s": 1.0,
+                "request_attempts": 1,
+                "retry_count": 0,
+                "request_wall_s": request_s,
+                "billing": {"actual_cost": None},
+            },
+        }},
+    }), encoding="utf-8")
+    report = root / label / "report.json"
+    report.write_text(json.dumps({
+        "rows": [{
+            "clip": "clip", "cer": cer, "n_gaps": 2, "n_auto_gaps": 1,
+        }],
+        "summary": {"cer": cer},
+        "gate": {"passed": True},
+    }), encoding="utf-8")
+    return label, report, transcripts
+
+
+def test_stability_analysis_compares_text_cer_and_telemetry(tmp_path):
+    runs = [
+        write_run(tmp_path, "one", "같은 문장", 0.01, 0.5),
+        write_run(tmp_path, "two", "같은 문장", 0.03, 0.7),
+        write_run(tmp_path, "three", "다른 문장", 0.08, 0.9),
+    ]
+
+    result = asr_stability.analyze(
+        runs,
+        min_text_stability=0.0,
+        max_mean_cer_range=0.10,
+        max_clip_cer_range=0.10,
+    )
+
+    assert result["n_runs"] == 3
+    assert result["normalized_text_stability_rate"] == 0.0
+    assert result["mean_cer_range"] == 0.07
+    assert result["max_clip_cer_range"] == 0.07
+    assert result["all_gates_passed"] is True
+    assert result["cut_topology_stability_rate"] == 1.0
+    assert result["gate"]["passed"] is True
+    assert result["runs"][0]["telemetry"]["hosted_calls"] == 1
+    assert result["runs"][0]["telemetry"]["timestamp_repairs"] == 1
+    assert result["runs"][0]["telemetry"]["actual_cost"] is None
